@@ -364,6 +364,7 @@ def main() -> int:
     commit_date = run(["git", "-C", str(ROOT), "show", "-s", "--format=%cI",
                        "HEAD"]).stdout.strip()
     BUILD.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(ASSETS, ignore_errors=True)
     ASSETS.mkdir(parents=True, exist_ok=True)
     (ASSETS / "files").mkdir(parents=True, exist_ok=True)
 
@@ -411,7 +412,15 @@ def main() -> int:
 
     if not args.skip_deploy:
         deploy_worker()
-        time.sleep(3)
+        # New workers.dev routes take a few seconds to answer 200 everywhere.
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            code, _ = http_get(worker_base + "/", timeout=15)
+            if code == 200:
+                break
+            time.sleep(5)
+        else:
+            say("publish: warning: page did not return 200 within 120 seconds")
 
     errors = verify(entries, artifacts, worker_base)
     record = {
