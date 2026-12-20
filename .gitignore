@@ -3,3 +3,4 @@
 /.build-out
 /cloudflare/assets/
 /cloudflare/.wrangler/
+/.pipelight/

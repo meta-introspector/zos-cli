@@ -19,6 +19,7 @@ Never prints secrets. Exit 0 only if every upload and public check passes.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import html
 import json
@@ -82,6 +83,36 @@ def http_put(url: str, data: bytes) -> int:
         return 0
 
 
+def http_delete(url: str) -> int:
+    req = urllib.request.Request(url, method="DELETE")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status
+    except urllib.error.HTTPError as exc:
+        return exc.code
+    except Exception:
+        return 0
+
+
+def nora_put(key: str, data: bytes) -> None:
+    """PUT to nora raw. 409 means the key exists: keep identical bytes, else replace."""
+    url = f"{NORA_URL}/raw/{key}"
+    code = http_put(url, data)
+    if code in (200, 201, 204):
+        return
+    if code == 409:
+        old_code, old = http_get(url)
+        if old_code == 200 and hashlib.sha256(old).hexdigest() == hashlib.sha256(data).hexdigest():
+            say(f"nora {key}: already present with same bytes")
+            return
+        if http_delete(url) in (200, 204):
+            code = http_put(url, data)
+            if code in (200, 201, 204):
+                say(f"nora {key}: replaced existing bytes")
+                return
+    die(f"nora push failed for {key}: HTTP {code}")
+
+
 def http_get(url: str, timeout=30) -> tuple[int, bytes]:
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
@@ -116,11 +147,14 @@ def git_info() -> tuple[str, str]:
 
 
 def make_source_tarball(version: str) -> pathlib.Path:
+    """Deterministic source tarball of git HEAD (gzip mtime 0, fixed prefix)."""
     out = BUILD / f"zos-cli-{version}-src.tar.gz"
-    proc = run(["git", "-C", str(ROOT), "archive", "--format=tar.gz",
-                "--prefix=zos-cli/", "-o", str(out), "HEAD"])
+    proc = subprocess.run(
+        ["git", "-C", str(ROOT), "archive", "--format=tar",
+         "--prefix=zos-cli/", "HEAD"], capture_output=True)
     if proc.returncode != 0:
-        die(f"git archive failed: {proc.stderr.strip()[-300:]}")
+        die(f"git archive failed: {proc.stderr.decode(errors='replace').strip()[-300:]}")
+    out.write_bytes(gzip.compress(proc.stdout, mtime=0))
     return out
 
 
@@ -129,9 +163,7 @@ def publish_file(path: pathlib.Path, version: str, role: str, mime: str) -> dict
     digest = hashlib.sha256(data).hexdigest()
     nora_key = f"zos-cli/{version}/{path.name}"
     nora_url = f"{NORA_URL}/raw/{nora_key}"
-    code = http_put(nora_url, data)
-    if code not in (200, 201, 204):
-        die(f"nora push failed for {nora_key}: HTTP {code}")
+    nora_put(nora_key, data)
     try:
         added = http_post_json(f"{IPFS_URL}/api/ipfs/add", data)
     except Exception as exc:
@@ -329,6 +361,8 @@ def main() -> int:
     if not binary.is_file():
         die(f"binary not found: {binary}")
     commit, _ = git_info()
+    commit_date = run(["git", "-C", str(ROOT), "show", "-s", "--format=%cI",
+                       "HEAD"]).stdout.strip()
     BUILD.mkdir(parents=True, exist_ok=True)
     ASSETS.mkdir(parents=True, exist_ok=True)
     (ASSETS / "files").mkdir(parents=True, exist_ok=True)
@@ -349,7 +383,7 @@ def main() -> int:
         "repo": REPO_URL,
         "commit": commit,
         "built_with": "nix build .#zos-cli",
-        "published": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "published": commit_date,
         "files": entries,
     }
     manifest_path = BUILD / f"zos-cli-{args.version}-manifest.json"
