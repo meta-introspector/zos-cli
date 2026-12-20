@@ -9380,6 +9380,662 @@ fn cmd_chroot_enter(name: Option<&str>, command: &[String]) -> Result<(), String
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// publish — the source/binary publish pipeline
+//
+// Each part of `scripts/publish.py` has a verb here, so an operator can run
+// one stage on its own: flake build, deterministic source tarball, nora raw,
+// IPFS add, Cloudflare Worker deploy, and the public byte checks. `all` runs
+// the full script.
+// ---------------------------------------------------------------------------
+
+fn publish_version(dir: &Path) -> String {
+    let text = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("version") {
+            if let Some((_, value)) = line.split_once('=') {
+                return value.trim().trim_matches('"').to_string();
+            }
+        }
+    }
+    "0.1.0".to_string()
+}
+
+fn publish_usage() -> String {
+    "\
+zos publish — build and publish zos-cli (source, binary, nora, IPFS, Worker)
+
+  zos publish build [--dir DIR]      run `nix build .#zos-cli` and print the
+                                     store path (the flake build part)
+  zos publish source [--dir DIR] [--version V] [--out FILE]
+                                     write the deterministic source tarball of
+                                     git HEAD (gzip mtime 0, prefix zos-cli/)
+  zos publish nora <file> [--key KEY] [--url URL] [--version V] [--dir DIR]
+                                     PUT one file to nora raw; an existing key
+                                     is kept when the bytes match, else replaced
+  zos publish ipfs <file> [--url URL]
+                                     POST one file to /api/ipfs/add; print CID
+  zos publish worker [--dir DIR]     deploy the Cloudflare Worker from
+                                     cloudflare/ with the SOPS registry creds
+                                     (values are never printed)
+  zos publish verify [--url BASE] [--manifest FILE]
+                                     check page, artifacts.json, /api/list,
+                                     /ipfs/<cid> bytes and sha256, nora URLs
+  zos publish all [--dir DIR] [--binary PATH] [--skip-deploy]
+                                     run scripts/publish.py end to end
+
+Defaults: --dir is the current directory; nora --url is $NORA_URL or
+http://127.0.0.1:4000; ipfs --url is $IPFS_URL or http://127.0.0.1:8094;
+verify --url is https://zos-cli.jmikedupont2.workers.dev."
+        .to_string()
+}
+
+fn curl_get_bytes(url: &str) -> Result<(u16, Vec<u8>), String> {
+    let out = std::process::Command::new("curl")
+        .args(["-sS", "-L", "--max-time", "120", "-w", "\n%{http_code}"])
+        .arg(url)
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "GET {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut body = out.stdout;
+    let pos = body
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .ok_or_else(|| format!("GET {url}: no HTTP status"))?;
+    let status: u16 = String::from_utf8_lossy(&body[pos + 1..])
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    body.truncate(pos);
+    Ok((status, body))
+}
+
+fn curl_send_bytes(url: &str, method: &str, data: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "300",
+            "-w",
+            "\n%{http_code}",
+            "-X",
+            method,
+            "-H",
+            "Content-Type: application/octet-stream",
+            "--data-binary",
+            "@-",
+        ])
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(data);
+    }
+    let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{method} {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut body = out.stdout;
+    let pos = body
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .ok_or_else(|| format!("{method} {url}: no HTTP status"))?;
+    let status: u16 = String::from_utf8_lossy(&body[pos + 1..])
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    body.truncate(pos);
+    Ok((status, body))
+}
+
+fn cmd_publish_build(dir: &Path) -> Result<(), String> {
+    let out = std::process::Command::new("nix")
+        .args(["build", ".#zos-cli", "--no-link", "--print-out-paths"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("nix: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "nix build failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let path = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .last()
+        .ok_or("nix build printed no output path")?;
+    println!("{path}");
+    Ok(())
+}
+
+fn cmd_publish_source(
+    dir: &Path,
+    version: &str,
+    out: Option<&str>,
+    as_json: bool,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let dest = match out {
+        Some(path) => PathBuf::from(path),
+        None => dir.join("build").join(format!("zos-cli-{version}-src.tar.gz")),
+    };
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let archive = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["archive", "--format=tar", "--prefix=zos-cli/", "HEAD"])
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if !archive.status.success() {
+        return Err(format!(
+            "git archive failed: {}",
+            String::from_utf8_lossy(&archive.stderr).trim()
+        ));
+    }
+    let mut child = Command::new("gzip")
+        .args(["-n", "-9", "-c"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("gzip: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&archive.stdout);
+    }
+    let gz = child.wait_with_output().map_err(|e| format!("gzip: {e}"))?;
+    if !gz.status.success() {
+        return Err(format!(
+            "gzip failed: {}",
+            String::from_utf8_lossy(&gz.stderr).trim()
+        ));
+    }
+    std::fs::write(&dest, &gz.stdout).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let digest = sha256_hex(&gz.stdout);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "file": dest.display().to_string(),
+                "bytes": gz.stdout.len(),
+                "sha256": digest,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "{}  {} bytes  sha256 {}",
+            dest.display(),
+            gz.stdout.len(),
+            digest
+        );
+    }
+    Ok(())
+}
+
+fn cmd_publish_nora(
+    file: &Path,
+    key: &str,
+    base: &str,
+    as_json: bool,
+) -> Result<(), String> {
+    let data = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let digest = sha256_hex(&data);
+    let url = format!("{}/raw/{}", base.trim_end_matches('/'), key.trim_start_matches('/'));
+    let (status, _) = curl_send_bytes(&url, "PUT", &data)?;
+    let mut action = "created";
+    if status == 409 {
+        let (get_status, old) = curl_get_bytes(&url)?;
+        if get_status == 200 && sha256_hex(&old) == digest {
+            action = "unchanged";
+        } else {
+            let (del_status, _) = curl_send_bytes(&url, "DELETE", b"")?;
+            if !(200..300).contains(&del_status) {
+                return Err(format!("nora {key}: DELETE returned HTTP {del_status}"));
+            }
+            let (put_status, _) = curl_send_bytes(&url, "PUT", &data)?;
+            if !(200..300).contains(&put_status) {
+                return Err(format!("nora {key}: replace PUT returned HTTP {put_status}"));
+            }
+            action = "replaced";
+        }
+    } else if !(200..300).contains(&status) {
+        return Err(format!("nora {key}: PUT returned HTTP {status}"));
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "key": key,
+                "url": url,
+                "bytes": data.len(),
+                "sha256": digest,
+                "action": action,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("{action}  {key}  {} bytes  sha256 {}", data.len(), digest);
+    }
+    Ok(())
+}
+
+fn cmd_publish_ipfs(file: &Path, base: &str, as_json: bool) -> Result<(), String> {
+    let data = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let digest = sha256_hex(&data);
+    let url = format!("{}/api/ipfs/add", base.trim_end_matches('/'));
+    let (status, body) = curl_send_bytes(&url, "POST", &data)?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "ipfs add {url}: HTTP {status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        ));
+    }
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|e| format!("ipfs add answer is not JSON: {e}"))?;
+    let cid = value
+        .get("cid")
+        .or_else(|| value.get("Cid"))
+        .or_else(|| value.get("Hash"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("ipfs add returned no cid: {}", String::from_utf8_lossy(&body).trim()))?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "file": file.display().to_string(),
+                "bytes": data.len(),
+                "sha256": digest,
+                "cid": cid,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("{cid}  {}  {} bytes  sha256 {}", file.display(), data.len(), digest);
+    }
+    Ok(())
+}
+
+fn publish_sops_extract(sops: &str, registry: &Path, age_key: &Path, field: &str) -> Result<String, String> {
+    let where_expr = format!("[\"cloudflare\"][\"{field}\"]");
+    let out = std::process::Command::new(sops)
+        .args(["-d", "--extract", &where_expr])
+        .arg(registry)
+        .env("SOPS_AGE_KEY_FILE", age_key)
+        .output()
+        .map_err(|e| format!("sops: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sops extract {field} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if value.starts_with('"') {
+        if let Ok(parsed) = serde_json::from_str::<String>(&value) {
+            value = parsed;
+        }
+    }
+    if value.is_empty() {
+        return Err(format!("sops extract {field} returned an empty value"));
+    }
+    Ok(value)
+}
+
+fn cmd_publish_worker(dir: &Path) -> Result<(), String> {
+    let cf = dir.join("cloudflare");
+    if !cf.join("wrangler.toml").is_file() {
+        return Err(format!("no Worker config at {}", cf.join("wrangler.toml").display()));
+    }
+    let registry = std::env::var("KANT_SOPS_REGISTRY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/mnt/data1/kant/pastebin/.sops/registry.sops.yaml"));
+    if !registry.is_file() {
+        return Err(format!("no sops registry at {}", registry.display()));
+    }
+    let age_key = std::env::var("SOPS_AGE_KEY_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home_dir().join(".config/sops/age/keys.txt"));
+    if !age_key.is_file() {
+        return Err(format!("no sops age key at {}", age_key.display()));
+    }
+    let sops = std::process::Command::new("sops")
+        .arg("--version")
+        .output()
+        .map_err(|_| "sops is not on PATH; cannot read Cloudflare credentials".to_string())?;
+    if !sops.status.success() {
+        return Err("sops is not usable; cannot read Cloudflare credentials".to_string());
+    }
+    let wrangler = home_dir().join(".nix-profile/bin/wrangler");
+    let wrangler_bin: PathBuf = if wrangler.is_file() {
+        wrangler
+    } else {
+        PathBuf::from("wrangler")
+    };
+    let token = publish_sops_extract("sops", &registry, &age_key, "api_token")?;
+    let account = publish_sops_extract("sops", &registry, &age_key, "account_id")?;
+    let out = std::process::Command::new(&wrangler_bin)
+        .args(["deploy", "--config", "wrangler.toml"])
+        .current_dir(&cf)
+        .env("CLOUDFLARE_API_TOKEN", token)
+        .env("CLOUDFLARE_ACCOUNT_ID", account)
+        .output()
+        .map_err(|e| format!("wrangler: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let tail: Vec<&str> = stdout.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+    for line in &tail {
+        println!("{line}");
+    }
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let err: Vec<&str> = stderr.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+        for line in &err {
+            eprintln!("{line}");
+        }
+        return Err(format!("wrangler deploy failed (exit {})", out.status.code().unwrap_or(1)));
+    }
+    Ok(())
+}
+
+fn cmd_publish_verify(
+    base: &str,
+    manifest: Option<&Path>,
+    as_json: bool,
+) -> Result<(), String> {
+    let base = base.trim_end_matches('/');
+    let mut errors: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+
+    let (status, artifacts_body) = curl_get_bytes(&format!("{base}/artifacts.json"))?;
+    if status != 200 {
+        errors.push(format!("/artifacts.json: HTTP {status}"));
+    }
+    for path in ["", "/api/list"] {
+        let url = format!("{base}{path}");
+        match curl_get_bytes(&url) {
+            Ok((code, body)) if code == 200 => {
+                if path.is_empty()
+                    && !String::from_utf8_lossy(&body).contains("zos-cli")
+                {
+                    errors.push("/: page has no zos-cli title".to_string());
+                }
+                checked += 1;
+            }
+            Ok((code, _)) => errors.push(format!("{path}: HTTP {code}")),
+            Err(e) => errors.push(e),
+        }
+    }
+
+    let doc: Value = match manifest {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?
+        }
+        None if status == 200 => serde_json::from_slice(&artifacts_body)
+            .map_err(|e| format!("artifacts.json: {e}"))?,
+        None => Value::Null,
+    };
+    let files = doc
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if files.is_empty() {
+        errors.push("no files in the artifact manifest".to_string());
+    }
+    for f in &files {
+        let name = f.get("name").and_then(Value::as_str).unwrap_or("-");
+        let cid = f.get("cid").and_then(Value::as_str).unwrap_or("");
+        let want_bytes = f.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let want_sha = f.get("sha256").and_then(Value::as_str).unwrap_or("");
+        if cid.is_empty() {
+            errors.push(format!("{name}: no cid in manifest"));
+            continue;
+        }
+        match curl_get_bytes(&format!("{base}/ipfs/{cid}")) {
+            Ok((code, body)) if code == 200 => {
+                let got_sha = sha256_hex(&body);
+                if body.len() as u64 != want_bytes || got_sha != want_sha {
+                    errors.push(format!(
+                        "/ipfs/{cid} ({name}): bytes {}/{} sha256 {}/{}",
+                        body.len(), want_bytes, &got_sha[..12.min(got_sha.len())], &want_sha[..12.min(want_sha.len())]
+                    ));
+                } else {
+                    checked += 1;
+                }
+            }
+            Ok((code, _)) => errors.push(format!("/ipfs/{cid} ({name}): HTTP {code}")),
+            Err(e) => errors.push(e),
+        }
+        if let Some(nora_url) = f.get("nora").and_then(Value::as_str) {
+            match curl_get_bytes(nora_url) {
+                Ok((code, _)) if code == 200 => checked += 1,
+                Ok((code, _)) => errors.push(format!("nora {nora_url}: HTTP {code}")),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "base": base,
+                "checked": checked,
+                "errors": errors,
+                "ok": errors.is_empty(),
+            }))
+            .unwrap()
+        );
+    } else {
+        for e in &errors {
+            println!("FAIL {e}");
+        }
+        if errors.is_empty() {
+            println!("ok  {checked} check(s) passed against {base}");
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} check(s) failed against {base}", errors.len()))
+    }
+}
+
+fn cmd_publish_all(dir: &Path, binary: Option<&str>, skip_deploy: bool) -> Result<(), String> {
+    let script = dir.join("scripts/publish.py");
+    if !script.is_file() {
+        return Err(format!("no publish script at {}", script.display()));
+    }
+    let bin: PathBuf = match binary {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let build_out = dir.join(".build-out");
+            if let Ok(out) = std::fs::read_to_string(&build_out) {
+                let out = out.trim();
+                if !out.is_empty() {
+                    PathBuf::from(out).join("bin/zos")
+                } else {
+                    dir.join("result/bin/zos")
+                }
+            } else {
+                dir.join("result/bin/zos")
+            }
+        }
+    };
+    if !bin.is_file() {
+        return Err(format!("binary not found: {} (run `zos publish build` or pass --binary)", bin.display()));
+    }
+    let mut cmd = std::process::Command::new("python3");
+    cmd.arg(&script).arg("--binary").arg(&bin);
+    if skip_deploy {
+        cmd.arg("--skip-deploy");
+    }
+    cmd.current_dir(dir);
+    let status = cmd.status().map_err(|e| format!("python3: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("publish.py failed (exit {})", status.code().unwrap_or(1)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// provision github — copy the SOPS-held secrets into GitHub Actions secrets
+//
+// The workflow in kant-zk-pastebin (.github/workflows/publish-cloudflare.yml)
+// reads CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID and KANT_ROOM_INVITE from
+// repository secrets.  Those values stay in the SOPS registry; this verb
+// copies them with `gh secret set` and never prints a value.
+// ---------------------------------------------------------------------------
+
+fn provision_github_specs() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("CLOUDFLARE_API_TOKEN", "[\"cloudflare\"][\"api_token\"]"),
+        ("CLOUDFLARE_ACCOUNT_ID", "[\"cloudflare\"][\"account_id\"]"),
+        ("KANT_ROOM_INVITE", "[\"KANT_ROOM_INVITE\"]"),
+    ]
+}
+
+fn sops_extract_expr(registry: &Path, expr: &str, age_key: &Path) -> Result<String, String> {
+    let out = std::process::Command::new("sops")
+        .args(["-d", "--extract", expr])
+        .arg(registry)
+        .env("SOPS_AGE_KEY_FILE", age_key)
+        .output()
+        .map_err(|e| format!("sops: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sops extract {expr} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut value = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if value.starts_with('"') {
+        if let Ok(parsed) = serde_json::from_str::<String>(&value) {
+            value = parsed;
+        }
+    }
+    if value.is_empty() {
+        return Err(format!("sops extract {expr} returned an empty value"));
+    }
+    Ok(value)
+}
+
+fn gh_secret_set(gh: &str, repo: &str, name: &str, value: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(gh)
+        .args(["secret", "set", name, "-R", repo])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("gh: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(value.as_bytes())
+            .map_err(|e| format!("gh stdin: {e}"))?;
+    }
+    let out = child.wait_with_output().map_err(|e| format!("gh: {e}"))?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr);
+        let tail: String = msg.chars().rev().take(300).collect::<String>().chars().rev().collect();
+        return Err(format!("gh secret set {name} failed: {}", tail.trim()));
+    }
+    Ok(())
+}
+
+fn cmd_provision_github(
+    repo: Option<&str>,
+    registry: Option<&str>,
+    age_key: Option<&str>,
+    dry_run: bool,
+    as_json: bool,
+) -> Result<(), String> {
+    let repo = repo
+        .map(str::to_string)
+        .or_else(|| std::env::var("GITHUB_REPOSITORY").ok())
+        .filter(|r| !r.trim().is_empty())
+        .ok_or("zos provision github --repo OWNER/REPO (or set GITHUB_REPOSITORY)")?;
+    let registry = PathBuf::from(
+        registry
+            .map(str::to_string)
+            .or_else(|| std::env::var("KANT_SOPS_REGISTRY").ok())
+            .unwrap_or_else(|| "/mnt/data1/kant/pastebin/.sops/registry.sops.yaml".to_string()),
+    );
+    let age_key = PathBuf::from(
+        age_key
+            .map(str::to_string)
+            .or_else(|| std::env::var("SOPS_AGE_KEY_FILE").ok())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}/.config/sops/age/keys.txt",
+                    std::env::var("HOME").unwrap_or_default()
+                )
+            }),
+    );
+    let gh = std::env::var("GH_BIN").unwrap_or_else(|_| "gh".to_string());
+    let mut rows = Vec::new();
+    for (name, expr) in provision_github_specs() {
+        let value = sops_extract_expr(&registry, expr, &age_key)?;
+        let bytes = value.len();
+        let set = if dry_run {
+            false
+        } else {
+            gh_secret_set(&gh, &repo, name, &value)?;
+            true
+        };
+        rows.push(json!({
+            "name": name,
+            "source": expr,
+            "bytes": bytes,
+            "set": set,
+        }));
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "repo": repo,
+                "dry_run": dry_run,
+                "secrets": rows,
+            }))
+            .unwrap()
+        );
+    } else {
+        for row in &rows {
+            println!(
+                "{} {} ({} bytes) from {}",
+                if dry_run { "would set" } else { "set" },
+                row["name"].as_str().unwrap_or(""),
+                row["bytes"],
+                row["source"].as_str().unwrap_or(""),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn usage() -> String {
     "\
 zos — the command-line driver for the plugin registry
@@ -9545,6 +10201,28 @@ zos — the command-line driver for the plugin registry
                                      endpoint as one user (new throwaway account,
                                      or log in with --user and --password, or
                                      $ZOS_PASTEBIN_USER/$ZOS_PASTEBIN_PASSWORD)
+
+  zos publish build [--dir DIR]      run `nix build .#zos-cli` and print the
+                                     store path
+  zos publish source [--dir DIR] [--version V] [--out FILE]
+                                     deterministic source tarball of git HEAD
+  zos publish nora <file> [--key K] [--url URL] [--version V] [--dir DIR]
+                                     PUT one file to nora raw (409-safe)
+  zos publish ipfs <file> [--url URL]
+                                     add one file to IPFS; prints its CID
+  zos publish worker [--dir DIR]     deploy the Cloudflare Worker from
+                                     cloudflare/ with SOPS registry creds
+  zos publish verify [--url BASE] [--manifest FILE]
+                                     check page, /artifacts.json, /api/list,
+                                     /ipfs/<cid> bytes and sha256, nora URLs
+  zos publish all [--dir DIR] [--binary PATH] [--skip-deploy]
+                                     run scripts/publish.py end to end
+
+  zos provision github [--repo OWNER/REPO] [--registry FILE] [--age-key FILE]
+                       [--dry-run] [--json]
+                                     set GitHub Actions secrets from SOPS:
+                                     CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
+                                     KANT_ROOM_INVITE (values are never printed)
 
   zos export plugin <name>... | --all   a plugin as three posts: every text file
              [--no-binary] [--dry-run]  with a sha256, the binary as an upload
@@ -10262,6 +10940,96 @@ fn main() {
                     "logout" => cmd_tile_logout(),
                     other => Err(format!(
                         "unknown 'zos tile {other}'\n\n  list, show, get, call, trace, page, session, login, logout"
+                    )),
+                }
+            }
+            "publish" => {
+                let value_flags = [
+                    "--dir",
+                    "--version",
+                    "--out",
+                    "--key",
+                    "--url",
+                    "--base",
+                    "--manifest",
+                    "--binary",
+                ];
+                let words = positional_args(rest, &value_flags);
+                let sub = words.first().map(String::as_str).ok_or_else(|| {
+                    format!("zos publish <build|source|nora|ipfs|worker|verify|all> [args]\n\n{}", publish_usage())
+                })?;
+                let dir = match opt(rest, "--dir") {
+                    Some(path) => PathBuf::from(path),
+                    None => std::env::current_dir().map_err(|e| format!("cwd: {e}"))?,
+                };
+                match sub {
+                    "help" => Err(publish_usage()),
+                    "build" => cmd_publish_build(&dir),
+                    "source" => {
+                        let version = opt(rest, "--version")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| publish_version(&dir));
+                        cmd_publish_source(&dir, &version, opt(rest, "--out"), as_json)
+                    }
+                    "nora" => {
+                        let file = words.get(1).ok_or("zos publish nora <file> [--key KEY] [--url URL]")?;
+                        let version = opt(rest, "--version")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| publish_version(&dir));
+                        let name = Path::new(file)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .ok_or("zos publish nora: file has no name")?;
+                        let key = opt(rest, "--key")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("zos-cli/{version}/{name}"));
+                        let base = opt(rest, "--url")
+                            .or_else(|| opt(rest, "--base"))
+                            .map(str::to_string)
+                            .or_else(|| std::env::var("NORA_URL").ok())
+                            .unwrap_or_else(|| "http://127.0.0.1:4000".to_string());
+                        cmd_publish_nora(Path::new(file), &key, &base, as_json)
+                    }
+                    "ipfs" => {
+                        let file = words.get(1).ok_or("zos publish ipfs <file> [--url URL]")?;
+                        let base = opt(rest, "--url")
+                            .or_else(|| opt(rest, "--base"))
+                            .map(str::to_string)
+                            .or_else(|| std::env::var("IPFS_URL").ok())
+                            .unwrap_or_else(|| "http://127.0.0.1:8094".to_string());
+                        cmd_publish_ipfs(Path::new(file), &base, as_json)
+                    }
+                    "worker" => cmd_publish_worker(&dir),
+                    "verify" => {
+                        let base = opt(rest, "--url")
+                            .or_else(|| opt(rest, "--base"))
+                            .unwrap_or("https://zos-cli.jmikedupont2.workers.dev");
+                        let manifest = opt(rest, "--manifest").map(PathBuf::from);
+                        cmd_publish_verify(base, manifest.as_deref(), as_json)
+                    }
+                    "all" => cmd_publish_all(&dir, opt(rest, "--binary"), flag(rest, "--skip-deploy")),
+                    other => Err(format!(
+                        "zos publish {other}: unknown verb\n\n{}",
+                        publish_usage()
+                    )),
+                }
+            }
+            "provision" => {
+                let value_flags = ["--repo", "--registry", "--age-key"];
+                let words = positional_args(rest, &value_flags);
+                let sub = words.first().map(String::as_str).ok_or(
+                    "zos provision github [--repo OWNER/REPO] [--registry FILE] [--age-key FILE] [--dry-run] [--json]",
+                )?;
+                match sub {
+                    "github" => cmd_provision_github(
+                        opt(rest, "--repo"),
+                        opt(rest, "--registry"),
+                        opt(rest, "--age-key"),
+                        flag(rest, "--dry-run"),
+                        as_json,
+                    ),
+                    other => Err(format!(
+                        "zos provision {other}: use github [--repo OWNER/REPO] [--dry-run] [--json]"
                     )),
                 }
             }

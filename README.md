@@ -46,12 +46,60 @@ Or run the script directly with an already built binary:
 python3 scripts/publish.py --binary ./result/bin/zos
 ```
 
+Each part of the publish pipeline also has a `zos publish` verb:
+
+```text
+zos publish build [--dir DIR]      nix build .#zos-cli; prints the store path
+zos publish source [--dir DIR] [--version V] [--out FILE]
+                                   deterministic source tarball of git HEAD
+zos publish nora <file> [--key K] [--url URL] [--version V] [--dir DIR]
+                                   PUT one file to nora raw (409-safe)
+zos publish ipfs <file> [--url URL]
+                                   add one file to IPFS; prints its CID
+zos publish worker [--dir DIR]     deploy the Cloudflare Worker from cloudflare/
+                                   with the SOPS registry credentials
+zos publish verify [--url BASE] [--manifest FILE]
+                                   check page, /artifacts.json, /api/list,
+                                   /ipfs/<cid> bytes and sha256, nora URLs
+zos publish all [--dir DIR] [--binary PATH] [--skip-deploy]
+                                   run scripts/publish.py end to end
+```
+
+Run these from the repository root (or pass `--dir`). `zos publish all` reuses
+the script, so the source tarball, hashes, and CIDs match the script's output.
+
+## Provision GitHub Actions secrets from SOPS
+
+`zos provision github` copies the secrets a GitHub workflow needs from the SOPS
+registry into repository Actions secrets with `gh secret set`. Values are never
+printed.
+
+```bash
+zos provision github --repo meta-introspector/kant-zk-pastebin --dry-run
+zos provision github --repo meta-introspector/kant-zk-pastebin
+```
+
+It sets:
+
+- `CLOUDFLARE_API_TOKEN` from `cloudflare.api_token`
+- `CLOUDFLARE_ACCOUNT_ID` from `cloudflare.account_id`
+- `KANT_ROOM_INVITE` from `KANT_ROOM_INVITE`
+
+The registry defaults to `/mnt/data1/kant/pastebin/.sops/registry.sops.yaml`
+(`KANT_SOPS_REGISTRY` overrides it). The age key defaults to
+`~/.config/sops/age/keys.txt` (`SOPS_AGE_KEY_FILE` overrides it). The target
+repository comes from `--repo` or `GITHUB_REPOSITORY`. `gh` must be logged in.
+
 Artifacts are published at:
 
 - nora raw: `https://solana.solfunmeme.com/nora/raw/zos-cli/<version>/<file>`
 - IPFS via the Cloudflare Worker: `https://zos-cli.jmikedupont2.workers.dev/ipfs/<cid>`
 - page: `https://zos-cli.jmikedupont2.workers.dev/`
 - artifact manifest: `https://zos-cli.jmikedupont2.workers.dev/artifacts.json`
+
+The `kant-zk-pastebin` workflow `.github/workflows/publish-cloudflare.yml`
+uses these secrets to update a room and publish files to the Cloudflare IPFS
+worker on `workflow_dispatch` (`message`, `file`, `public`, `private`).
 
 `scripts/publish.py` reads the Cloudflare token from the SOPS registry
 (`/mnt/data1/kant/pastebin/.sops/registry.sops.yaml`) with the user's age key.

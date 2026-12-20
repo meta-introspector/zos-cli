@@ -150,14 +150,22 @@ def git_info() -> tuple[str, str]:
 
 
 def make_source_tarball(version: str) -> pathlib.Path:
-    """Deterministic source tarball of git HEAD (gzip mtime 0, fixed prefix)."""
+    """Deterministic source tarball of git HEAD (gzip -n -9, fixed prefix).
+
+    Uses the same gzip flags as `zos publish source` so both produce the
+    same bytes and the same CID.
+    """
     out = BUILD / f"zos-cli-{version}-src.tar.gz"
     proc = subprocess.run(
         ["git", "-C", str(ROOT), "archive", "--format=tar",
          "--prefix=zos-cli/", "HEAD"], capture_output=True)
     if proc.returncode != 0:
         die(f"git archive failed: {proc.stderr.decode(errors='replace').strip()[-300:]}")
-    out.write_bytes(gzip.compress(proc.stdout, mtime=0))
+    packed = subprocess.run(["gzip", "-n", "-9", "-c"], input=proc.stdout,
+                            capture_output=True)
+    if packed.returncode != 0:
+        die(f"gzip failed: {packed.stderr.decode(errors='replace').strip()[-300:]}")
+    out.write_bytes(packed.stdout)
     return out
 
 
