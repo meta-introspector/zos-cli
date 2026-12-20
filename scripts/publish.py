@@ -114,8 +114,11 @@ def nora_put(key: str, data: bytes) -> None:
 
 
 def http_get(url: str, timeout=30) -> tuple[int, bytes]:
+    # Cloudflare blocks the default Python-urllib User-Agent with HTTP 403;
+    # use the same curl-style agent that public checks use.
+    req = urllib.request.Request(url, headers={"User-Agent": "curl/8.5.0"})
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
