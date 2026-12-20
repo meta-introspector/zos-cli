@@ -97,9 +97,11 @@ Artifacts are published at:
 - page: `https://zos-cli.jmikedupont2.workers.dev/`
 - artifact manifest: `https://zos-cli.jmikedupont2.workers.dev/artifacts.json`
 
-The `kant-zk-pastebin` workflow `.github/workflows/publish-cloudflare.yml`
-uses these secrets to update a room and publish files to the Cloudflare IPFS
-worker on `workflow_dispatch` (`message`, `file`, `public`, `private`).
+The `kant-zk-pastebin` workflow `.github/workflows/update-room.yml` uses
+`KANT_ROOM_INVITE` to post build check-ins on push and a `message` input on
+`workflow_dispatch`. The Cloudflare secrets are also used by its other
+workflows. File publishing to Cloudflare IPFS runs on the host with
+`scripts/publish-cloudflare.py`.
 
 `scripts/publish.py` reads the Cloudflare token from the SOPS registry
 (`/mnt/data1/kant/pastebin/.sops/registry.sops.yaml`) with the user's age key.
