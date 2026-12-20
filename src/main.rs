@@ -9901,10 +9901,11 @@ fn cmd_publish_all(dir: &Path, binary: Option<&str>, skip_deploy: bool) -> Resul
 // ---------------------------------------------------------------------------
 // provision github — copy the SOPS-held secrets into GitHub Actions secrets
 //
-// The workflow in kant-zk-pastebin (.github/workflows/publish-cloudflare.yml)
-// reads CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID and KANT_ROOM_INVITE from
-// repository secrets.  Those values stay in the SOPS registry; this verb
-// copies them with `gh secret set` and never prints a value.
+// The workflows in kant-zk-pastebin (.github/workflows/update-room.yml and
+// .github/workflows/archive-results.yml) read CLOUDFLARE_API_TOKEN,
+// CLOUDFLARE_ACCOUNT_ID, KANT_ROOM_INVITE and IPFS_WRITE_TOKEN from repository
+// secrets.  Those values stay in the SOPS registry; this verb copies them with
+// `gh secret set` and never prints a value.
 // ---------------------------------------------------------------------------
 
 fn provision_github_specs() -> Vec<(&'static str, &'static str)> {
@@ -9912,6 +9913,7 @@ fn provision_github_specs() -> Vec<(&'static str, &'static str)> {
         ("CLOUDFLARE_API_TOKEN", "[\"cloudflare\"][\"api_token\"]"),
         ("CLOUDFLARE_ACCOUNT_ID", "[\"cloudflare\"][\"account_id\"]"),
         ("KANT_ROOM_INVITE", "[\"KANT_ROOM_INVITE\"]"),
+        ("IPFS_WRITE_TOKEN", "[\"IPFS_WRITE_TOKEN\"]"),
     ]
 }
 
@@ -10222,7 +10224,8 @@ zos — the command-line driver for the plugin registry
                        [--dry-run] [--json]
                                      set GitHub Actions secrets from SOPS:
                                      CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID,
-                                     KANT_ROOM_INVITE (values are never printed)
+                                     KANT_ROOM_INVITE, IPFS_WRITE_TOKEN
+                                     (values are never printed)
 
   zos export plugin <name>... | --all   a plugin as three posts: every text file
              [--no-binary] [--dry-run]  with a sha256, the binary as an upload

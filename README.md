@@ -84,6 +84,7 @@ It sets:
 - `CLOUDFLARE_API_TOKEN` from `cloudflare.api_token`
 - `CLOUDFLARE_ACCOUNT_ID` from `cloudflare.account_id`
 - `KANT_ROOM_INVITE` from `KANT_ROOM_INVITE`
+- `IPFS_WRITE_TOKEN` from `IPFS_WRITE_TOKEN`
 
 The registry defaults to `/mnt/data1/kant/pastebin/.sops/registry.sops.yaml`
 (`KANT_SOPS_REGISTRY` overrides it). The age key defaults to
@@ -99,8 +100,10 @@ Artifacts are published at:
 
 The `kant-zk-pastebin` workflow `.github/workflows/update-room.yml` uses
 `KANT_ROOM_INVITE` to post build check-ins on push and a `message` input on
-`workflow_dispatch`. The Cloudflare secrets are also used by its other
-workflows. File publishing to Cloudflare IPFS runs on the host with
+`workflow_dispatch`. `.github/workflows/archive-results.yml` uses
+`IPFS_WRITE_TOKEN` to store perf data and reports on the IPFS node, then
+posts the CIDs to the room. The Cloudflare secrets are also used by its
+other workflows. File publishing to Cloudflare IPFS runs on the host with
 `scripts/publish-cloudflare.py`.
 
 `scripts/publish.py` reads the Cloudflare token from the SOPS registry
