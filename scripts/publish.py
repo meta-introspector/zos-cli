@@ -388,17 +388,19 @@ def main() -> int:
         "commit": commit,
         "built_with": "nix build .#zos-cli",
         "published": commit_date,
-        "files": entries,
+        "files": list(entries),
     }
     manifest_path = BUILD / f"zos-cli-{args.version}-manifest.json"
     manifest_path.write_text(json.dumps(artifacts, indent=2) + "\n")
-    entries.append(publish_file(manifest_path, args.version, "manifest",
-                                "application/json"))
-    manifest_path.write_text(json.dumps(artifacts, indent=2) + "\n")
+    # The manifest file describes source and binary only; do not include it in
+    # its own file list (that would change the bytes after they were uploaded).
+    manifest_entry = publish_file(manifest_path, args.version, "manifest",
+                                  "application/json")
+    all_entries = entries + [manifest_entry]
 
     # Worker assets: one file per CID, CID map, artifact metadata, page.
     cid_manifest = {}
-    for f in entries:
+    for f in all_entries:
         src = BUILD / f["name"]
         shutil.copy2(src, ASSETS / "files" / f["cid"])
         cid_manifest[f["cid"]] = {
@@ -425,7 +427,7 @@ def main() -> int:
         else:
             say("publish: warning: page did not return 200 within 120 seconds")
 
-    errors = verify(entries, artifacts, worker_base)
+    errors = verify(all_entries, artifacts, worker_base)
     record = {
         "worker_base": worker_base,
         "artifacts": artifacts,
@@ -434,7 +436,7 @@ def main() -> int:
     (BUILD / "published.json").write_text(json.dumps(record, indent=2) + "\n")
     say(f"page: {worker_base}/")
     say(f"manifest: {worker_base}/artifacts.json")
-    for f in entries:
+    for f in all_entries:
         say(f"  {f['name']}: nora={f['nora']} ipfs={f['cid']}")
     if errors:
         for e in errors:
