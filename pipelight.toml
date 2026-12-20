@@ -1,0 +1,22 @@
+# zos-cli — Pipelight publish pipeline
+# Run: cd /home/mdupont/projects/zos-cli && pipelight run publish-zos-cli
+
+[[pipelines]]
+name = "publish-zos-cli"
+triggers = [{ actions = ["manual"] }]
+
+[[pipelines.steps]]
+name = "build-flake"
+commands = [
+  "echo '=== Building zos-cli from flake.nix ==='",
+  "cd /home/mdupont/projects/zos-cli && nix build .#zos-cli --no-link --print-out-paths | tail -1 > .build-out",
+  "echo '  -> flake build complete'"
+]
+
+[[pipelines.steps]]
+name = "publish-nora-ipfs-cloudflare"
+commands = [
+  "echo '=== Publishing source and binary to nora, IPFS, and Cloudflare ==='",
+  "cd /home/mdupont/projects/zos-cli && OUT=$(cat .build-out) && python3 scripts/publish.py --binary \"$OUT/bin/zos\"",
+  "echo '  -> publish complete'"
+]

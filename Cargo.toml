@@ -1,0 +1,20 @@
+# Its own workspace root on purpose: `~/zos-server` is a member of a workspace
+# whose other crates reference paths that are not on this machine, and this
+# binary must build from the registry alone.
+[workspace]
+
+[package]
+name = "zos-cli"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0"
+description = "`zos` — the command-line driver for the plugin registry"
+
+[[bin]]
+name = "zos"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libloading = "0.8"
