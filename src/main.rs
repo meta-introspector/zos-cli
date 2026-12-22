@@ -10394,7 +10394,7 @@ fn cmd_peer(rest: &[String], as_json: bool) -> Result<(), String> {
     let value_flags = ["--url", "--body", "--file"];
     let words = positional_args(rest, &value_flags);
     let sub = words.first().map(String::as_str).unwrap_or("list");
-    let entries = load_registry()?;
+    let entries = load_registry().unwrap_or_default();
     match sub {
         "list" | "ls" => cmd_peer_list(&entries, as_json),
         "invoke" | "call" => {
