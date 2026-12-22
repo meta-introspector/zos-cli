@@ -36,18 +36,21 @@ jobs:
         env:
           RELAY: ${{ inputs.relay }}
         run: |
-          set -e
-          ./result/bin/zos peer ping "$RELAY" || true
-          ./result/bin/zos peer request "$RELAY" "/" || true
+          set +e
+          ./result/bin/zos peer ping "$RELAY"
+          ./result/bin/zos peer request "$RELAY" "/"
 
       - name: Chat check-in
-        if: ${{ secrets.KANT_ROOM_INVITE != '' }}
         env:
           KANT_ROOM_INVITE: ${{ secrets.KANT_ROOM_INVITE }}
           MSG: ${{ inputs.message }}
           RUN_ID: ${{ github.run_id }}
         run: |
           set +e
+          if [ -z "${KANT_ROOM_INVITE:-}" ]; then
+            echo "KANT_ROOM_INVITE not set; skipping chat"
+            exit 0
+          fi
           NAME="gh-zos-${RUN_ID}"
           ./result/bin/zos chat say "$MSG" --as "$NAME" --invite "$KANT_ROOM_INVITE" --json
           ./result/bin/zos chat read --invite "$KANT_ROOM_INVITE" --limit 5 --json
