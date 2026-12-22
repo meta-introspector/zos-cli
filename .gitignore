@@ -5,3 +5,4 @@
 /cloudflare/.wrangler/
 /.pipelight/
 /result
+.cargo/config.toml
