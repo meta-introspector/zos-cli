@@ -10459,8 +10459,32 @@ fn cmd_search_github(query: &str, limit: usize, as_json: bool) -> Result<(), Str
     Ok(())
 }
 
+fn cmd_search_live(relay: &str, query: &str, limit: usize, as_json: bool) -> Result<(), String> {
+    let url = format!("{}/search?q={}&limit={}", relay.trim_end_matches('/'),
+        query.replace(' ', "+"), limit);
+    let text = http_text(&url)?;
+    let value: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&value).unwrap());
+        return Ok(());
+    }
+    let count = value.get("count").and_then(Value::as_u64).unwrap_or(0);
+    println!("live search via {} : {} result(s) for {:?}", relay, count, query);
+    if let Some(arr) = value.get("results").and_then(Value::as_array) {
+        for r in arr {
+            let name = r.get("full_name").and_then(Value::as_str).unwrap_or("-");
+            let desc = r.get("description").and_then(Value::as_str).unwrap_or("");
+            let stars = r.get("stars").and_then(Value::as_u64).unwrap_or(0);
+            let src = r.get("source").and_then(Value::as_str).unwrap_or("-");
+            println!("{name}  ★{stars}  [{src}]\n  {desc}");
+        }
+    }
+    Ok(())
+}
+
 fn cmd_search_cmd(rest: &[String], as_json: bool) -> Result<(), String> {
-    let words = positional_args(rest, &["--limit"]);
+    let value_flags = ["--limit", "--relay"];
+    let words = positional_args(rest, &value_flags);
     let sub = words.first().map(String::as_str).unwrap_or("github");
     match sub {
         "github" | "gh" => {
@@ -10468,7 +10492,13 @@ fn cmd_search_cmd(rest: &[String], as_json: bool) -> Result<(), String> {
             let limit = opt(rest, "--limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(10);
             cmd_search_github(query, limit, as_json)
         }
-        other => Err(format!("zos search {other}: use github")),
+        "live" | "relay" | "cf" => {
+            let query = words.get(1).map(String::as_str).unwrap_or("zos relay");
+            let limit = opt(rest, "--limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(10);
+            let relay = opt(rest, "--relay").unwrap_or("https://solana.solfunmeme.com/relay");
+            cmd_search_live(relay, query, limit, as_json)
+        }
+        other => Err(format!("zos search {other}: use github, live")),
     }
 }
 
