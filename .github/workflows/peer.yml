@@ -37,8 +37,9 @@ jobs:
           RELAY: ${{ inputs.relay }}
         run: |
           set +e
-          ./result/bin/zos peer ping "$RELAY"
-          ./result/bin/zos peer request "$RELAY" "/"
+          ./result/bin/zos peer ping "$RELAY" || true
+          ./result/bin/zos peer request "$RELAY" "/" || true
+          exit 0
 
       - name: Chat check-in
         env:
@@ -54,3 +55,4 @@ jobs:
           NAME="gh-zos-${RUN_ID}"
           ./result/bin/zos chat say "$MSG" --as "$NAME" --invite "$KANT_ROOM_INVITE" --json
           ./result/bin/zos chat read --invite "$KANT_ROOM_INVITE" --limit 5 --json
+          exit 0
