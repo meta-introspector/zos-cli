@@ -6,3 +6,4 @@
 /.pipelight/
 /result
 .cargo/config.toml
+.wrangler/
