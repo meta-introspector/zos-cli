@@ -1,0 +1,93 @@
+name: Cloudflare resources to KB
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: "GitHub issue number used as KB"
+        required: false
+        default: "1"
+      relay:
+        description: "Relay URL to manage resources in"
+        required: false
+        default: "https://solana.solfunmeme.com/relay"
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: meta-introspector/install-nix-action@v26
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Build zos
+        run: nix build .#zos-cli
+
+      - name: Fetch Cloudflare resources
+        run: |
+          set -e
+          ACC="${CLOUDFLARE_ACCOUNT_ID}"
+          BASE="https://api.cloudflare.com/client/v4/accounts/${ACC}"
+          AUTH="Authorization: Bearer ${CLOUDFLARE_API_TOKEN}"
+          mkdir -p /tmp/cf
+          curl -sS -H "$AUTH" "${BASE}/workers/scripts" > /tmp/cf/workers.json
+          curl -sS -H "$AUTH" "${BASE}/storage/kv/namespaces" > /tmp/cf/kv.json
+          curl -sS -H "$AUTH" "${BASE}/r2/buckets" > /tmp/cf/r2.json
+          curl -sS -H "$AUTH" "${BASE}/durable_objects/namespaces" > /tmp/cf/do.json
+          echo "workers:"; jq '.result | length' /tmp/cf/workers.json
+          echo "kv:"; jq '.result | length' /tmp/cf/kv.json
+          echo "r2:"; jq '.result | length' /tmp/cf/r2.json
+          echo "do:"; jq '.result | length' /tmp/cf/do.json
+
+      - name: Post inventory to KB (issue)
+        env:
+          ISSUE: ${{ inputs.issue }}
+        run: |
+          set +e
+          python3 - <<'PY'
+import json
+def names(path, key="name"):
+    try:
+        d=json.load(open(path))
+        r=d.get("result", [])
+        return [x.get(key) or x.get("id") or x for x in r]
+    except Exception as e:
+        return [f"err:{e}"]
+lines=[]
+lines.append("Cloudflare resource inventory")
+for f,k in [("workers.json","script"),("kv.json","title"),("r2.json","name"),("do.json","name")]:
+    ns=names("/tmp/cf/"+f, k)
+    # fallback: try common keys
+    if not ns or (len(ns)==1 and str(ns[0]).startswith("err")):
+        ns=names("/tmp/cf/"+f)
+    lines.append(f"- {f}: {len(ns)} -> {', '.join(str(x) for x in ns)}")
+open("/tmp/cf/summary.txt","w").write("\n".join(lines))
+print("\n".join(lines))
+PY
+          ./result/bin/zos signal github send --issue "$ISSUE" "$(cat /tmp/cf/summary.txt)" || true
+          exit 0
+
+      - name: Manage in relay room
+        env:
+          RELAY: ${{ inputs.relay }}
+          ISSUE: ${{ inputs.issue }}
+        run: |
+          set +e
+          ROOM="cf-resources"
+          while IFS= read -r line; do
+            ./result/bin/zos signal relay send --relay "$RELAY" --room "$ROOM" "$line" || true
+          done < /tmp/cf/summary.txt
+          ./result/bin/zos signal relay poll --relay "$RELAY" --room "$ROOM" --cursor 0 || true
+          exit 0
