@@ -54,10 +54,10 @@ jobs:
       - name: Build summary
         run: |
           set -e
-          W=$(jq -r '.result | map(.id // .name // .script) | join(", ")' /tmp/cf/workers.json)
-          K=$(jq -r '.result | map(.title // .name // .id) | join(", ")' /tmp/cf/kv.json)
-          R=$(jq -r '.result | map(.name // .id) | join(", ")' /tmp/cf/r2.json)
-          D=$(jq -r '.result | map(.name // .class // .id) | join(", ")' /tmp/cf/do.json)
+          W=$(jq -r '(.result // []) | map(.id // .name // .script) | join(", ")' /tmp/cf/workers.json)
+          K=$(jq -r '(.result // []) | map(.title // .name // .id) | join(", ")' /tmp/cf/kv.json)
+          R=$(jq -r '(.result // []) | map(.name // .id) | join(", ")' /tmp/cf/r2.json)
+          D=$(jq -r '(.result // []) | map(.name // .class // .id) | join(", ")' /tmp/cf/do.json)
           {
             echo "Cloudflare resource inventory"
             echo "- workers: $W"
