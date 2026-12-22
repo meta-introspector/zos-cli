@@ -11,9 +11,14 @@ on:
         description: "Relay URL to peer with (non-Durable-Objects)"
         required: false
         default: "https://solana.solfunmeme.com/relay"
+      signal_issue:
+        description: "GitHub issue number used as signal channel"
+        required: false
+        default: "1"
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   peer:
@@ -35,7 +40,7 @@ jobs:
       - name: Search GitHub for peer nodes
         run: |
           set +e
-          ./result/bin/zos search github "zos relay" --limit 5 || true
+          ./result/bin/zos search github "kant relay" --limit 5 || true
           exit 0
 
       - name: Peer with the relay
@@ -52,7 +57,6 @@ jobs:
           KANT_ROOM_INVITE: ${{ secrets.KANT_ROOM_INVITE }}
           MSG: ${{ inputs.message }}
           RUN_ID: ${{ github.run_id }}
-          RELAY: ${{ inputs.relay }}
         run: |
           set +e
           if [ -z "${KANT_ROOM_INVITE:-}" ]; then
@@ -62,4 +66,35 @@ jobs:
           NAME="gh-zos-${RUN_ID}"
           ./result/bin/zos chat say "$MSG" --as "$NAME" --invite "$KANT_ROOM_INVITE" --json
           ./result/bin/zos chat read --invite "$KANT_ROOM_INVITE" --limit 5 --json
+          exit 0
+
+      - name: Send signal (echo) to GitHub issue
+        env:
+          ISSUE: ${{ inputs.signal_issue }}
+          RUN_ID: ${{ github.run_id }}
+          MSG: ${{ inputs.message }}
+        run: |
+          set +e
+          SIGNAL="run ${RUN_ID}: ${MSG}"
+          ./result/bin/zos signal github send --issue "$ISSUE" "$SIGNAL" || true
+          exit 0
+
+      - name: Poll signals from GitHub issue
+        env:
+          ISSUE: ${{ inputs.signal_issue }}
+        run: |
+          set +e
+          ./result/bin/zos signal github poll --issue "$ISSUE" || true
+          exit 0
+
+      - name: Send signal to public relay
+        env:
+          RELAY: ${{ inputs.relay }}
+          RUN_ID: ${{ github.run_id }}
+          MSG: ${{ inputs.message }}
+        run: |
+          set +e
+          ROOM="gh-zos-${RUN_ID}"
+          ./result/bin/zos signal relay send --relay "$RELAY" --room "$ROOM" "run ${RUN_ID}: ${MSG}" || true
+          ./result/bin/zos signal relay poll --relay "$RELAY" --room "$ROOM" --cursor 0 || true
           exit 0
