@@ -10184,6 +10184,12 @@ zos — the command-line driver for the plugin registry
   zos chat watch [invite|url] [--cursor N] [--wait S]
                                      follow new messages as they arrive
 
+  zos peer list [--json]             peer plugins in the registry
+  zos peer invoke <name> <op> [json] dlopen a peer plugin and run one operation
+  zos peer ping <url>                is a zos node reachable
+  zos peer request <url> <path> [json]
+                                     GET or POST a path on a zos node or relay
+
   zos paste post [--title T] [--description D] [--keywords K] [--reply-to ID]
                  [--file F | --body TEXT|-]  post a paste (stdin otherwise)
   zos paste reply <id|CID> [...]     answer a thread; a CID is resolved to the
@@ -10276,6 +10282,150 @@ $ZOS_EXPORT_DIR/cache."
 
 extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
+}
+
+// --------------------------------------------------------------------------- 
+// peer -- talk to other zos nodes (plugins and HTTP endpoints)
+// ---------------------------------------------------------------------------
+
+fn cmd_peer_list(entries: &[Entry], as_json: bool) -> Result<(), String> {
+    let peers: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| {
+            e.kind == "peer"
+                || e.integration.contains_key("peer")
+                || e.integration.contains_key("peers")
+                || e.name.contains("peer")
+        })
+        .collect();
+    if as_json {
+        let rows: Vec<Value> = peers
+            .iter()
+            .map(|e| {
+                json!({
+                    "name": e.name,
+                    "type": e.kind,
+                    "version": e.version,
+                    "drivers": e.drivers(),
+                    "binary": e.binary,
+                    "binary_state": e.binary_state(),
+                    "peer": e.integration.get("peer").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+        return Ok(());
+    }
+    if peers.is_empty() {
+        println!("no peer plugins in the registry");
+        return Ok(());
+    }
+    let width = peers.iter().map(|e| e.name.len()).max().unwrap_or(4).max(4);
+    println!("{:<width$}  {:<8}  {}", "name", "type", "binary");
+    for e in &peers {
+        println!("{:<width$}  {:<8}  {}", e.name, e.kind, e.binary_state());
+    }
+    println!("\n{} peer plugin(s)", peers.len());
+    Ok(())
+}
+
+fn cmd_peer_invoke(
+    entries: &[Entry],
+    name: &str,
+    operation: &str,
+    input: &str,
+    as_json: bool,
+) -> Result<(), String> {
+    let entry = find(entries, name)?;
+    let answer = invoke_binary(entry, operation, input)?;
+    match serde_json::from_str::<Value>(&answer) {
+        Ok(value) => println!("{}", serde_json::to_string_pretty(&value).unwrap()),
+        Err(_) => println!("{answer}"),
+    }
+    let _ = as_json;
+    Ok(())
+}
+
+fn cmd_peer_ping(url: &str) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    match http_text(url) {
+        Ok(body) => {
+            println!("ok  {}  {} ms  {} bytes", url, started.elapsed().as_millis(), body.len());
+            Ok(())
+        }
+        Err(e) => {
+            println!("FAIL {url}: {e}");
+            Err(format!("peer unreachable: {url}"))
+        }
+    }
+}
+
+fn cmd_peer_request(url: &str, path: &str, body: Option<&str>) -> Result<(), String> {
+    let base = url.trim_end_matches('/');
+    let p = if path.starts_with("http://") || path.starts_with("https://") {
+        path.to_string()
+    } else if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let target = if p.starts_with("http://") || p.starts_with("https://") {
+        p
+    } else {
+        format!("{base}{p}")
+    };
+    if let Some(body) = body {
+        let answer = http_post_json(&target, body)?;
+        match serde_json::from_str::<Value>(&answer) {
+            Ok(value) => println!("{}", serde_json::to_string_pretty(&value).unwrap()),
+            Err(_) => println!("{answer}"),
+        }
+    } else {
+        let answer = http_text(&target)?;
+        match serde_json::from_str::<Value>(&answer) {
+            Ok(value) => println!("{}", serde_json::to_string_pretty(&value).unwrap()),
+            Err(_) => println!("{answer}"),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_peer(rest: &[String], as_json: bool) -> Result<(), String> {
+    let value_flags = ["--url", "--body", "--file"];
+    let words = positional_args(rest, &value_flags);
+    let sub = words.first().map(String::as_str).unwrap_or("list");
+    let entries = load_registry()?;
+    match sub {
+        "list" | "ls" => cmd_peer_list(&entries, as_json),
+        "invoke" | "call" => {
+            let name = words.get(1).ok_or("zos peer invoke <name> <op> [json]")?;
+            let op = words.get(2).ok_or("zos peer invoke <name> <op> [json]")?;
+            let input = words.get(3).map(String::as_str).unwrap_or("{}");
+            cmd_peer_invoke(&entries, name, op, input, as_json)
+        }
+        "ping" => {
+            let url = words.get(1).ok_or("zos peer ping <url>")?;
+            cmd_peer_ping(url)
+        }
+        "request" | "get" | "post" => {
+            let url = opt(rest, "--url")
+                .map(str::to_string)
+                .or_else(|| words.get(1).map(String::as_str).map(str::to_string))
+                .ok_or("zos peer request <url> <path> [json] (or --url BASE)")?;
+            let path = words.get(2).map(String::as_str).unwrap_or("/");
+            let body = if let Some(p) = opt(rest, "--file") {
+                Some(std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?)
+            } else if let Some(b) = opt(rest, "--body") {
+                Some(use_stdin_if_dash(b)?)
+            } else {
+                words.get(3).cloned()
+            };
+            cmd_peer_request(&url, path, body.as_deref())
+        }
+        other => Err(format!(
+            "zos peer {other}: use list, invoke, ping or request\n\n  zos peer list [--json]\n  zos peer invoke <name> <op> [json] [--json]\n  zos peer ping <url>\n  zos peer request <url> <path> [json] [--url BASE] [--body TEXT|-] [--file F]"
+        )),
+    }
 }
 
 fn main() {
@@ -10611,6 +10761,9 @@ fn main() {
                         "unknown 'zos chat {other}'\n\n  join, read, say, watch"
                     )),
                 }
+            }
+            "peer" | "peers" => {
+                cmd_peer(rest, as_json)
             }
             "paste" => {
                 let value_flags = [

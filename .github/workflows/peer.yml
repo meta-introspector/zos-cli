@@ -1,0 +1,53 @@
+name: Peer and chat
+
+on:
+  workflow_dispatch:
+    inputs:
+      message:
+        description: "Message to post to the room"
+        required: false
+        default: "zos-cli peer check-in"
+      relay:
+        description: "Relay URL to peer with"
+        required: false
+        default: "https://kant-zk-relay-rs-test.jmikedupont2.workers.dev"
+
+permissions:
+  contents: read
+
+jobs:
+  peer:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: meta-introspector/install-nix-action@v26
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Build zos
+        run: |
+          nix build .#zos-cli --print-out-paths | tee /tmp/out-path
+          ls -l result/bin/zos
+
+      - name: Peer with the relay
+        env:
+          RELAY: ${{ inputs.relay }}
+        run: |
+          set -e
+          ./result/bin/zos peer ping "$RELAY" || true
+          ./result/bin/zos peer request "$RELAY" "/" || true
+
+      - name: Chat check-in
+        if: ${{ secrets.KANT_ROOM_INVITE != '' }}
+        env:
+          KANT_ROOM_INVITE: ${{ secrets.KANT_ROOM_INVITE }}
+          MSG: ${{ inputs.message }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set +e
+          NAME="gh-zos-${RUN_ID}"
+          ./result/bin/zos chat say "$MSG" --as "$NAME" --invite "$KANT_ROOM_INVITE" --json
+          ./result/bin/zos chat read --invite "$KANT_ROOM_INVITE" --limit 5 --json
