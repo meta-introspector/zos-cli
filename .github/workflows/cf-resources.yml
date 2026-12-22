@@ -46,43 +46,38 @@ jobs:
           curl -sS -H "$AUTH" "${BASE}/storage/kv/namespaces" > /tmp/cf/kv.json
           curl -sS -H "$AUTH" "${BASE}/r2/buckets" > /tmp/cf/r2.json
           curl -sS -H "$AUTH" "${BASE}/durable_objects/namespaces" > /tmp/cf/do.json
-          echo "workers:"; jq '.result | length' /tmp/cf/workers.json
-          echo "kv:"; jq '.result | length' /tmp/cf/kv.json
-          echo "r2:"; jq '.result | length' /tmp/cf/r2.json
-          echo "do:"; jq '.result | length' /tmp/cf/do.json
+          echo "workers: $(jq '.result | length' /tmp/cf/workers.json)"
+          echo "kv: $(jq '.result | length' /tmp/cf/kv.json)"
+          echo "r2: $(jq '.result | length' /tmp/cf/r2.json)"
+          echo "do: $(jq '.result | length' /tmp/cf/do.json)"
+
+      - name: Build summary
+        run: |
+          set -e
+          W=$(jq -r '.result | map(.id // .name // .script) | join(", ")' /tmp/cf/workers.json)
+          K=$(jq -r '.result | map(.title // .name // .id) | join(", ")' /tmp/cf/kv.json)
+          R=$(jq -r '.result | map(.name // .id) | join(", ")' /tmp/cf/r2.json)
+          D=$(jq -r '.result | map(.name // .class // .id) | join(", ")' /tmp/cf/do.json)
+          {
+            echo "Cloudflare resource inventory"
+            echo "- workers: $W"
+            echo "- kv: $K"
+            echo "- r2: $R"
+            echo "- durable_objects: $D"
+          } > /tmp/cf/summary.txt
+          cat /tmp/cf/summary.txt
 
       - name: Post inventory to KB (issue)
         env:
           ISSUE: ${{ inputs.issue }}
         run: |
           set +e
-          python3 - <<'PY'
-import json
-def names(path, key="name"):
-    try:
-        d=json.load(open(path))
-        r=d.get("result", [])
-        return [x.get(key) or x.get("id") or x for x in r]
-    except Exception as e:
-        return [f"err:{e}"]
-lines=[]
-lines.append("Cloudflare resource inventory")
-for f,k in [("workers.json","script"),("kv.json","title"),("r2.json","name"),("do.json","name")]:
-    ns=names("/tmp/cf/"+f, k)
-    # fallback: try common keys
-    if not ns or (len(ns)==1 and str(ns[0]).startswith("err")):
-        ns=names("/tmp/cf/"+f)
-    lines.append(f"- {f}: {len(ns)} -> {', '.join(str(x) for x in ns)}")
-open("/tmp/cf/summary.txt","w").write("\n".join(lines))
-print("\n".join(lines))
-PY
           ./result/bin/zos signal github send --issue "$ISSUE" "$(cat /tmp/cf/summary.txt)" || true
           exit 0
 
       - name: Manage in relay room
         env:
           RELAY: ${{ inputs.relay }}
-          ISSUE: ${{ inputs.issue }}
         run: |
           set +e
           ROOM="cf-resources"
