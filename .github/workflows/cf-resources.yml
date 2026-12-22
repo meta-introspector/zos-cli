@@ -82,7 +82,7 @@ jobs:
           set +e
           ROOM="cf-resources"
           while IFS= read -r line; do
-            ./result/bin/zos signal relay send --relay "$RELAY" --room "$ROOM" "$line" || true
+            ./result/bin/zos signal relay send --relay "$RELAY" --room "$ROOM" --message "$line" || true
           done < /tmp/cf/summary.txt
           ./result/bin/zos signal relay poll --relay "$RELAY" --room "$ROOM" --cursor 0 || true
           exit 0

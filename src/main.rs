@@ -10535,14 +10535,14 @@ fn cmd_signal_relay_poll(relay: &str, room: &str, cursor: &str) -> Result<(), St
 }
 
 fn cmd_signal(rest: &[String], _as_json: bool) -> Result<(), String> {
-    let words = positional_args(rest, &["--issue", "--repo", "--relay", "--room", "--cursor", "--since", "--limit"]);
+    let words = positional_args(rest, &["--issue", "--repo", "--relay", "--room", "--cursor", "--since", "--limit", "--message"]);
     let target = words.first().map(String::as_str).unwrap_or("github");
     let action = words.get(1).map(String::as_str).unwrap_or("poll");
     match (target, action) {
         ("github", "send") => {
             let issue = opt(rest, "--issue").ok_or_else(|| "need --issue".to_string())?;
             let repo = opt(rest, "--repo").unwrap_or("meta-introspector/zos-cli");
-            let msg = if words.len() > 2 { words[2..].join(" ") } else { "signal".to_string() };
+            let msg = opt(rest, "--message").map(String::from).unwrap_or_else(|| if words.len() > 2 { words[2..].join(" ") } else { "signal".to_string() });
             cmd_signal_github_send(issue, &msg, repo)
         }
         ("github", "poll") => {
@@ -10553,7 +10553,7 @@ fn cmd_signal(rest: &[String], _as_json: bool) -> Result<(), String> {
         ("relay", "send") => {
             let relay = opt(rest, "--relay").ok_or_else(|| "need --relay".to_string())?;
             let room = opt(rest, "--room").ok_or_else(|| "need --room".to_string())?;
-            let msg = if words.len() > 2 { words[2..].join(" ") } else { "signal".to_string() };
+            let msg = opt(rest, "--message").map(String::from).unwrap_or_else(|| if words.len() > 2 { words[2..].join(" ") } else { "signal".to_string() });
             cmd_signal_relay_send(relay, room, &msg)
         }
         ("relay", "poll") => {
