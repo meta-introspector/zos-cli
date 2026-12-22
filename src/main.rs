@@ -10428,6 +10428,50 @@ fn cmd_peer(rest: &[String], as_json: bool) -> Result<(), String> {
     }
 }
 
+
+
+fn cmd_search_github(query: &str, limit: usize, as_json: bool) -> Result<(), String> {
+    let out = std::process::Command::new("gh")
+        .args(["search", "repos", query, "--limit", &limit.to_string(), "--json", "name,fullName,url,description,stargazersCount"])
+        .output()
+        .map_err(|e| format!("gh: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("gh search failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let value: Value = serde_json::from_str(&text).map_err(|e| format!("gh output: {e}"))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&value).unwrap());
+        return Ok(());
+    }
+    let arr = value.as_array().cloned().unwrap_or_default();
+    if arr.is_empty() {
+        println!("no repositories found for {query:?}");
+        return Ok(());
+    }
+    for r in &arr {
+        let name = r.get("fullName").and_then(Value::as_str).unwrap_or("-");
+        let desc = r.get("description").and_then(Value::as_str).unwrap_or("");
+        let stars = r.get("stargazersCount").and_then(Value::as_u64).unwrap_or(0);
+        let url = r.get("url").and_then(Value::as_str).unwrap_or("");
+        println!("{name}  ★{stars}\n  {desc}\n  {url}");
+    }
+    Ok(())
+}
+
+fn cmd_search_cmd(rest: &[String], as_json: bool) -> Result<(), String> {
+    let words = positional_args(rest, &["--limit"]);
+    let sub = words.first().map(String::as_str).unwrap_or("github");
+    match sub {
+        "github" | "gh" => {
+            let query = words.get(1).map(String::as_str).unwrap_or("zos relay");
+            let limit = opt(rest, "--limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(10);
+            cmd_search_github(query, limit, as_json)
+        }
+        other => Err(format!("zos search {other}: use github")),
+    }
+}
+
 fn main() {
     // Rust ignores SIGPIPE, so `zos list | head` would panic on the closed
     // stdout instead of ending the way every other Unix filter does.
@@ -10764,6 +10808,9 @@ fn main() {
             }
             "peer" | "peers" => {
                 cmd_peer(rest, as_json)
+            }
+            "search" => {
+                cmd_search_cmd(rest, as_json)
             }
             "paste" => {
                 let value_flags = [

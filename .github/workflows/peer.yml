@@ -8,9 +8,9 @@ on:
         required: false
         default: "zos-cli peer check-in"
       relay:
-        description: "Relay URL to peer with"
+        description: "Relay URL to peer with (non-Durable-Objects)"
         required: false
-        default: "https://kant-zk-relay-rs-test.jmikedupont2.workers.dev"
+        default: "https://solana.solfunmeme.com/relay"
 
 permissions:
   contents: read
@@ -32,13 +32,19 @@ jobs:
           nix build .#zos-cli --print-out-paths | tee /tmp/out-path
           ls -l result/bin/zos
 
+      - name: Search GitHub for peer nodes
+        run: |
+          set +e
+          ./result/bin/zos search github "zos relay" --limit 5 || true
+          exit 0
+
       - name: Peer with the relay
         env:
           RELAY: ${{ inputs.relay }}
         run: |
           set +e
-          ./result/bin/zos peer ping "$RELAY" || true
-          ./result/bin/zos peer request "$RELAY" "/" || true
+          ./result/bin/zos peer ping "$RELAY/health" || true
+          ./result/bin/zos peer request "$RELAY" "/health" || true
           exit 0
 
       - name: Chat check-in
@@ -46,6 +52,7 @@ jobs:
           KANT_ROOM_INVITE: ${{ secrets.KANT_ROOM_INVITE }}
           MSG: ${{ inputs.message }}
           RUN_ID: ${{ github.run_id }}
+          RELAY: ${{ inputs.relay }}
         run: |
           set +e
           if [ -z "${KANT_ROOM_INVITE:-}" ]; then
