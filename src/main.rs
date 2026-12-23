@@ -5622,6 +5622,264 @@ fn cmd_git_index(as_json: bool) -> Result<(), String> {
     print_answer(as_json, &public_http("GET", "/api/git-index", None)?)
 }
 
+// ── vendormod: the collected rust modules, found and onboarded by zos ─────
+//
+// The archive index does not carry the crate trees on data1, so `zos search`
+// cannot see them. These verbs read the collected file list that already
+// names every rust module (one path per line) and answer from it: no `find`,
+// no walk of the disk. The list is the index the collector wrote, and the
+// crate root is the path in front of the first `/src/`.
+
+const VENDORMOD_BIN_DEFAULT: &str = "/mnt/data1/nix/vendor/rust/cargo2nix/submodules/cargo-clean/tools/cargo-vendormod/target/release/cargo-vendormod";
+const VENDORMOD_LIST_DEFAULT: &str = "/mnt/data1/nix/index/allrs.txt";
+const VENDORMOD_BASE_DEFAULT: &str = "/mnt/data1/nix";
+const VENDORMOD_INDEX_DEFAULT: &str = "/mnt/data3/vendormod/crate-index.tsv";
+const VENDORMOD_SCAN_DEFAULT: &str = "/mnt/data3/vendormod/scan-results";
+const VENDORMOD_SHMEM_DEFAULT: &str = "@ipld_car_shmem_data3_repos";
+
+fn vendormod_env(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+/// Read the collected .rs list and group it by crate root: the path before the
+/// first `/src/`, with the number of modules under it. Sorted by root.
+fn vendormod_roots_from_list(list: &str) -> Result<Vec<(String, usize)>, String> {
+    let body = std::fs::read_to_string(list).map_err(|e| format!("{list}: {e}"))?;
+    let mut roots: BTreeMap<String, usize> = BTreeMap::new();
+    for line in body.lines() {
+        let path = line.trim();
+        if path.is_empty() {
+            continue;
+        }
+        if let Some(i) = path.find("/src/") {
+            *roots.entry(path[..i].to_string()).or_insert(0) += 1;
+        }
+    }
+    Ok(roots.into_iter().collect())
+}
+
+fn vendormod_read_index(index: &str) -> Result<Vec<(String, usize)>, String> {
+    let body = std::fs::read_to_string(index).map_err(|e| format!("{index}: {e}"))?;
+    let mut rows = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (root, n) = line.split_once('\t').unwrap_or((line, "0"));
+        rows.push((root.to_string(), n.parse::<usize>().unwrap_or(0)));
+    }
+    Ok(rows)
+}
+
+fn cmd_vendormod_index(rest: &[String], as_json: bool) -> Result<(), String> {
+    let list = opt(rest, "--list")
+        .map(String::from)
+        .unwrap_or_else(|| vendormod_env("ZOS_VENDORMOD_LIST", VENDORMOD_LIST_DEFAULT));
+    let out = opt(rest, "--out")
+        .map(String::from)
+        .unwrap_or_else(|| vendormod_env("ZOS_VENDORMOD_INDEX", VENDORMOD_INDEX_DEFAULT));
+    let roots = vendormod_roots_from_list(&list)?;
+    if let Some(dir) = Path::new(&out).parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut text = String::from("# crate-root\tmodules\n");
+    for (root, n) in &roots {
+        text.push_str(&format!("{root}\t{n}\n"));
+    }
+    let modules: usize = roots.iter().map(|(_, n)| n).sum();
+    std::fs::write(&out, &text).map_err(|e| format!("{out}: {e}"))?;
+    if as_json {
+        println!(
+            "{}",
+            json!({"list": list, "index": out, "crate_roots": roots.len(), "modules": modules})
+        );
+    } else {
+        println!("{} crate roots, {} modules from {} -> {}", roots.len(), modules, list, out);
+    }
+    Ok(())
+}
+
+fn cmd_vendormod_search(rest: &[String], as_json: bool) -> Result<(), String> {
+    let value_flags = ["--limit", "--list", "--index"];
+    let words = positional_args(rest, &value_flags);
+    let words = &words[words.len().min(1)..];
+    if words.is_empty() {
+        return Err("zos vendormod search <query> [--limit N] [--json]".to_string());
+    }
+    let limit = opt(rest, "--limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(20);
+    let terms: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    let index = opt(rest, "--index")
+        .map(String::from)
+        .unwrap_or_else(|| vendormod_env("ZOS_VENDORMOD_INDEX", VENDORMOD_INDEX_DEFAULT));
+    let rows = match vendormod_read_index(&index) {
+        Ok(rows) if !rows.is_empty() => rows,
+        _ => {
+            let list = opt(rest, "--list")
+                .map(String::from)
+                .unwrap_or_else(|| vendormod_env("ZOS_VENDORMOD_LIST", VENDORMOD_LIST_DEFAULT));
+            vendormod_roots_from_list(&list)?
+        }
+    };
+    let total = rows.len();
+    let hits: Vec<&(String, usize)> = rows
+        .iter()
+        .filter(|(root, _)| {
+            let lower = root.to_lowercase();
+            terms.iter().all(|t| lower.contains(t))
+        })
+        .take(limit)
+        .collect();
+    if as_json {
+        let items: Vec<Value> = hits
+            .iter()
+            .map(|(root, n)| json!({"root": root, "modules": n}))
+            .collect();
+        println!("{}", json!({"query": words.join(" "), "total": total, "count": items.len(), "results": items}));
+        return Ok(());
+    }
+    if hits.is_empty() {
+        println!("no crate root matches {} ({} searched)", words.join(" "), total);
+        return Ok(());
+    }
+    for (root, n) in &hits {
+        println!("{:5} {}", n, root);
+    }
+    println!("{} of {} crate roots", hits.len(), total);
+    Ok(())
+}
+
+fn cmd_vendormod_status(rest: &[String], as_json: bool) -> Result<(), String> {
+    let index = opt(rest, "--index")
+        .map(String::from)
+        .unwrap_or_else(|| vendormod_env("ZOS_VENDORMOD_INDEX", VENDORMOD_INDEX_DEFAULT));
+    let rows = vendormod_read_index(&index).unwrap_or_default();
+    let modules: usize = rows.iter().map(|(_, n)| n).sum();
+    let bin = vendormod_env("ZOS_VENDORMOD_BIN", VENDORMOD_BIN_DEFAULT);
+    let have_bin = Path::new(&bin).exists();
+    if as_json {
+        println!(
+            "{}",
+            json!({"index": index, "index_exists": Path::new(&index).exists(), "crate_roots": rows.len(), "modules": modules, "bin": bin, "bin_exists": have_bin})
+        );
+    } else {
+        println!("index   {} ({} crate roots, {} modules)", index, rows.len(), modules);
+        println!("bin     {} ({})", bin, if have_bin { "present" } else { "missing" });
+    }
+    Ok(())
+}
+
+fn cmd_vendormod_scan(rest: &[String]) -> Result<(), String> {
+    let bin = vendormod_env("ZOS_VENDORMOD_BIN", VENDORMOD_BIN_DEFAULT);
+    let list = opt(rest, "--list")
+        .map(String::from)
+        .unwrap_or_else(|| vendormod_env("ZOS_VENDORMOD_LIST", VENDORMOD_LIST_DEFAULT));
+    let base = opt(rest, "--base")
+        .map(String::from)
+        .unwrap_or_else(|| vendormod_env("ZOS_VENDORMOD_BASE", VENDORMOD_BASE_DEFAULT));
+    let out = opt(rest, "--out")
+        .map(String::from)
+        .unwrap_or_else(|| vendormod_env("ZOS_VENDORMOD_SCAN", VENDORMOD_SCAN_DEFAULT));
+    let dry = flag(rest, "--dry-run");
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("scan-index")
+        .arg("--file-list")
+        .arg(&list)
+        .arg("--base-dir")
+        .arg(&base)
+        .arg("--ext")
+        .arg(".rs")
+        .arg("--output-dir")
+        .arg(&out);
+    if let Some(n) = opt(rest, "--max-lines") {
+        cmd.arg("--max-lines").arg(n);
+    }
+    if flag(rest, "--sample") {
+        cmd.arg("--sample");
+    }
+    if dry {
+        cmd.arg("--dry-run");
+    } else {
+        // scan-index has no --shmem-socket: the shmem client reads
+        // IPLD_CAR_SOCKET_NAME, so that is the socket this call uses.
+        cmd.arg("--shmem");
+    }
+    if flag(rest, "--verbose") {
+        cmd.arg("--verbose");
+    }
+    let status = cmd.status().map_err(|e| format!("{bin}: {e}"))?;
+    if !status.success() {
+        return Err(format!("cargo-vendormod scan-index: {status}"));
+    }
+    Ok(())
+}
+
+fn cmd_vendormod_ingest(rest: &[String]) -> Result<(), String> {
+    let bin = vendormod_env("ZOS_VENDORMOD_BIN", VENDORMOD_BIN_DEFAULT);
+    let source = opt(rest, "--source-dir")
+        .ok_or("zos vendormod ingest --source-dir DIR [--output-dir DIR] [--shmem-socket SOCK] [--no-git-status] [--dry-run]")?;
+    let out = opt(rest, "--output-dir").unwrap_or("./vendormod-registry");
+    let socket = opt(rest, "--shmem-socket")
+        .map(String::from)
+        .unwrap_or_else(|| vendormod_env("ZOS_SHMEM_SOCKET", VENDORMOD_SHMEM_DEFAULT));
+    let dry = flag(rest, "--dry-run");
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("ingest")
+        .arg("--source-dir")
+        .arg(source)
+        .arg("--output-dir")
+        .arg(out);
+    if flag(rest, "--no-git-status") {
+        cmd.arg("--no-git-status");
+    }
+    if let Some(n) = opt(rest, "--max-parallel") {
+        cmd.arg("--max-parallel").arg(n);
+    }
+    if dry {
+        cmd.arg("--dry-run");
+    } else {
+        cmd.arg("--shmem").arg("--shmem-socket").arg(&socket);
+    }
+    if flag(rest, "--verbose") {
+        cmd.arg("--verbose");
+    }
+    let status = cmd.status().map_err(|e| format!("{bin}: {e}"))?;
+    if !status.success() {
+        return Err(format!("cargo-vendormod ingest: {status}"));
+    }
+    Ok(())
+}
+
+fn cmd_vendormod(rest: &[String], as_json: bool) -> Result<(), String> {
+    const HELP: &str = "zos vendormod <index|search|status|scan|ingest> [args]\n\n  zos vendormod index [--list FILE] [--out FILE] [--json]\n                                     crate roots from the collected .rs list\n  zos vendormod search <query> [--limit N] [--json]\n                                     crate roots that match every word\n  zos vendormod status [--json]     what the vendormod index and tool hold\n  zos vendormod scan [--list FILE] [--base DIR] [--out DIR]\n                     [--max-lines N] [--sample] [--dry-run] [--verbose]\n                                     cargo-vendormod scan-index into IPLD shmem\n                                     (socket: IPLD_CAR_SOCKET_NAME)\n  zos vendormod ingest --source-dir DIR [--output-dir DIR] [--shmem-socket SOCK]\n                       [--no-git-status] [--max-parallel N] [--dry-run] [--verbose]\n                                     cargo-vendormod ingest of a submodule tree";
+    let value_flags = [
+        "--list",
+        "--base",
+        "--out",
+        "--index",
+        "--limit",
+        "--shmem-socket",
+        "--source-dir",
+        "--output-dir",
+        "--max-lines",
+        "--max-parallel",
+    ];
+    let words = positional_args(rest, &value_flags);
+    let Some(sub) = words.first().map(String::as_str) else {
+        return Err(HELP.to_string());
+    };
+    match sub {
+        "index" => cmd_vendormod_index(rest, as_json),
+        "search" => cmd_vendormod_search(rest, as_json),
+        "status" => cmd_vendormod_status(rest, as_json),
+        "scan" => cmd_vendormod_scan(rest),
+        "ingest" => cmd_vendormod_ingest(rest),
+        other => Err(format!("zos vendormod {other}: use index, search, status, scan, ingest")),
+    }
+}
+
 /// GET /api/introspect/{fn} — the compiler plug-ins and the zombie driver,
 /// reflected. Four functions read four different things, so this verb takes the
 /// function name and whatever argument it needs (`--arg`), rather than a flag
@@ -10144,6 +10402,10 @@ zos — the command-line driver for the plugin registry
                                      LIST: paste,doc,git,chat — default all four
   zos git search <query> [--limit N] [--names-only]
   zos git index                      the git mounts this host has indexed
+  zos vendormod index|search|status|scan|ingest
+                                     the collected rust modules: crate roots from
+                                     the collected .rs list, and cargo-vendormod
+                                     scan-index / ingest over them
   zos introspect <fn> [--arg VALUE]  the compiler plug-ins and the zombie rustc
                                      driver: plugins, drivers, probe, zombie
   zos task board [--q TEXT] [--limit N]
@@ -10934,7 +11196,27 @@ fn main() {
                 cmd_peer(rest, as_json)
             }
             "search" => {
-                cmd_search_cmd(rest, as_json)
+                // A first word of github, gh, live, relay or cf is the provider
+                // probe. Anything else is full text over pastes, docs, git and
+                // chat, which is what `zos search <query>` says it does.
+                if matches!(
+                    rest.first().map(String::as_str),
+                    Some("github" | "gh" | "live" | "relay" | "cf")
+                ) {
+                    cmd_search_cmd(rest, as_json)
+                } else {
+                    let value_flags = ["--limit", "--mode", "--scope", "--sources"];
+                    let words = positional_args(rest, &value_flags);
+                    let query = words.join(" ");
+                    cmd_search(
+                        &query,
+                        opt(rest, "--limit"),
+                        opt(rest, "--mode"),
+                        opt(rest, "--scope"),
+                        opt(rest, "--sources"),
+                        as_json,
+                    )
+                }
             }
             "signal" | "signals" => {
                 cmd_signal(rest, as_json)
@@ -11097,19 +11379,7 @@ fn main() {
                     )),
                 }
             }
-            "search" => {
-                let value_flags = ["--limit", "--mode", "--scope", "--sources"];
-                let words = positional_args(rest, &value_flags);
-                let query = words.join(" ");
-                cmd_search(
-                    &query,
-                    opt(rest, "--limit"),
-                    opt(rest, "--mode"),
-                    opt(rest, "--scope"),
-                    opt(rest, "--sources"),
-                    as_json,
-                )
-            }
+            "vendormod" | "vm" => cmd_vendormod(rest, as_json),
             "git" => {
                 let value_flags = ["--limit"];
                 let words = positional_args(rest, &value_flags);
