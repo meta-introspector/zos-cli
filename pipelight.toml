@@ -52,6 +52,17 @@ commands = [
   "python3 /home/mdupont/projects/zos-cli/scripts/pipeline.py --dir /home/mdupont/projects/cloudflare-mock-server --package cloudflare-mock-server"
 ]
 
+# ── Chroot via terrars: nix build -> terrars scaffold -> zos chroot create/deploy ──
+[[pipelines]]
+name = "chroot-terrars"
+triggers = [{ actions = ["manual"] }]
+
+[[pipelines.steps]]
+name = "build-terrars-create"
+commands = [
+  "NAME=${NAME:-chroot-terrars} FLAKE=${FLAKE:-/mnt/data3/projects_real/system-manager} ATTR=${ATTR:-systemConfigs.all-services} TERRARS_CFG=${TERRARS_CFG:-} /home/mdupont/projects/zos-cli/scripts/chroot-terrars.sh"
+]
+
 # ── Automated pipeline: all packages ──
 [[pipelines]]
 name = "pipeline-all"
