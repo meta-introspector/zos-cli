@@ -14,6 +14,24 @@ zos ipfs jobs [--json]
 This repository is the standalone home of the `zos-cli` crate. It was split
 out from `meta-introspector/zos-server`.
 
+## Smart diskfree: `zos df`
+
+`zos df` combines live filesystem usage with the local DiskGraph index built
+from `~/git/diskgraph` and stored in `/mnt/data3/diskgraph-data`:
+
+```text
+zos df [PATH...] [--limit N] [--scope ID] [--index] [--json]
+```
+
+It prints real filesystems with `ok` / `tight` / `CRITICAL` health, then the
+DiskGraph store health, latest snapshot, and biggest directories when a
+snapshot is available. If the selected scope has no published snapshot,
+`zos df --index` enqueues a walk; `--json` exposes both sections for tools.
+
+Overrides: `ZOS_DISKGRAPH_BIN`, `ZOS_DISKGRAPH_DATA`, `ZOS_DISKGRAPH_SCOPE`,
+`ZOS_DISKGRAPH_TILE`. Procedure and current state:
+`~/DOCS/2026-12-23-zos-df-smart-diskfree.md`.
+
 ## Build
 
 ```bash
@@ -90,6 +108,28 @@ The registry defaults to `/mnt/data1/kant/pastebin/.sops/registry.sops.yaml`
 (`KANT_SOPS_REGISTRY` overrides it). The age key defaults to
 `~/.config/sops/age/keys.txt` (`SOPS_AGE_KEY_FILE` overrides it). The target
 repository comes from `--repo` or `GITHUB_REPOSITORY`. `gh` must be logged in.
+
+## Release ISO to archive.org and Cloudflare IPFS
+
+`zos archive publish-iso` mirrors a release ISO to the Internet Archive item and
+publishes its IPFS chunk list and chunks to the Cloudflare `ipfs-public` Worker.
+The default file is the ZOS packages 2 add-on ISO.
+
+```bash
+zos archive publish-iso /mnt/data3/zos-packages2-iso/zos-packages-2.iso --json
+```
+
+It verifies the ISO chunk list, copies the chunks and chunk-list JSON into
+`/mnt/data3/kant/ipfs-public`, updates the Worker manifest and `public.tsv`,
+deploys the Worker once, verifies every `/ipfs/<cid>` with `HEAD`, uploads the
+ISO to archive.org when it is absent, waits for it to appear in the item
+metadata, and records it in `/mnt/data3/zos-release/archive-org.json`.
+
+Use `zos archive cf-ipfs <file> --json` for the Cloudflare IPFS half only, and
+`zos archive upload <file> --json` for the archive.org half only.
+
+Procedure and current URLs:
+`~/DOCS/2026-12-26-zos-packages2-archive-cf-ipfs.md`.
 
 Artifacts are published at:
 

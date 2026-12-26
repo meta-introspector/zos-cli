@@ -18,3 +18,8 @@ path = "src/main.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libloading = "0.8"
+# The Rust Terraform stack builder, from the checkout of the terrars git repo on
+# this host (the same path dependency ~/projects/fast/declare uses). terrars
+# authors and serializes the chroot stack in src/chroot_stack.rs; there is no
+# terraform binary and no shell wrapper in this path.
+terrars = { path = "/mnt/data1/time-2026/02-february/27/terrars" }

@@ -85,3 +85,14 @@ name = "cloudflare-mock-server"
 commands = [
   "python3 /home/mdupont/projects/zos-cli/scripts/pipeline.py --dir /home/mdupont/projects/cloudflare-mock-server --package cloudflare-mock-server"
 ]
+
+# ── Per-vendor-package pipeline: vendormod -> nora raw -> wasm -> chroot ──
+[[pipelines]]
+name = "vendor-packages"
+triggers = [{ actions = ["manual"] }]
+
+[[pipelines.steps]]
+name = "run"
+commands = [
+  "python3 /home/mdupont/projects/zos-cli/scripts/vendor-packages.py"
+]

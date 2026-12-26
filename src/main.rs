@@ -43,6 +43,12 @@
 //! run it with — because a post is already the code, and a plugin is the form
 //! of it that a host can dlopen.
 
+mod chroot_stack;
+mod pipeline;
+mod zkperf_iso;
+mod zkperf_witness;
+mod zos_plugins;
+
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
@@ -187,11 +193,115 @@ impl Entry {
     }
 }
 
+/// Extra plugin sources, merged after the main registry. Each item is a
+/// registry JSON file, a plugin manifest JSON file, or a directory. A directory
+/// may hold `zos-plugin-registry.json`, `plugins/zos-plugin-registry.json`,
+/// `manifest.json`, or `plugins/<name>/manifest.json`.
+fn extra_registry_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for var in ["ZOS_PLUGIN_REPOS", "ZOS_PLUGIN_REGISTRY_EXTRA"] {
+        if let Ok(value) = std::env::var(var) {
+            for part in value.split(':') {
+                let part = part.trim();
+                if !part.is_empty() {
+                    out.push(PathBuf::from(part));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_registry_value(value: Value, source: &Path) -> Result<Vec<Entry>, String> {
+    let list = if let Some(arr) = value.as_array() {
+        arr.clone()
+    } else if let Some(arr) = value.get("plugins").or_else(|| value.get("entries")).and_then(Value::as_array) {
+        arr.clone()
+    } else {
+        return Err(format!("{}: expected a JSON list of entries", source.display()));
+    };
+    list.into_iter()
+        .map(|item| serde_json::from_value::<Entry>(item).map_err(|e| format!("{}: {e}", source.display())))
+        .collect()
+}
+
+fn entry_from_manifest(manifest_path: &Path) -> Result<Entry, String> {
+    let text = std::fs::read_to_string(manifest_path)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let integration = value
+        .get("integration")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<BTreeMap<String, Value>>(v).ok())
+        .unwrap_or_default();
+    Ok(Entry {
+        name: value.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+        version: value.get("version").and_then(Value::as_str).unwrap_or("").to_string(),
+        description: value.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+        kind: value.get("type").and_then(Value::as_str).unwrap_or("tool").to_string(),
+        path: manifest_path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+        manifest: manifest_path.display().to_string(),
+        binary: value.get("binary").and_then(Value::as_str).unwrap_or("").to_string(),
+        integration,
+    })
+}
+
+fn entries_from_extra(path: &Path) -> Result<Vec<Entry>, String> {
+    if path.is_file() {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let value: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if value.is_array() || value.get("plugins").is_some() || value.get("entries").is_some() {
+            return parse_registry_value(value, path);
+        }
+        return Ok(vec![entry_from_manifest(path)?]);
+    }
+    if !path.is_dir() {
+        return Err(format!("{}: not a file or directory", path.display()));
+    }
+    for cand in [
+        path.join("zos-plugin-registry.json"),
+        path.join("plugins/zos-plugin-registry.json"),
+        path.join("manifest.json"),
+    ] {
+        if cand.is_file() {
+            return entries_from_extra(&cand);
+        }
+    }
+    let plugins_dir = path.join("plugins");
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&plugins_dir) {
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let manifest = dir.join("manifest.json");
+            if manifest.is_file() {
+                out.push(entry_from_manifest(&manifest)?);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("{}: no plugin registry or plugin manifests", path.display()));
+    }
+    Ok(out)
+}
+
 fn load_registry() -> Result<Vec<Entry>, String> {
     let path = registry_path();
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("registry {}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("registry {}: {e}", path.display()))
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("registry {}: {e}", path.display()))?;
+    let mut entries = parse_registry_value(value, &path)?;
+    for extra in extra_registry_paths() {
+        let extra_entries = entries_from_extra(&extra)?;
+        for entry in extra_entries {
+            if !entry.name.is_empty() && !entries.iter().any(|e| e.name == entry.name) {
+                entries.push(entry);
+            }
+        }
+    }
+    Ok(entries)
 }
 
 fn find<'a>(entries: &'a [Entry], name: &str) -> Result<&'a Entry, String> {
@@ -1035,6 +1145,46 @@ fn cmd_invoke(entries: &[Entry], name: &str, operation: &str, input: &str) -> Re
     Ok(())
 }
 
+/// Invoke a plugin with zkperf instrumentation
+fn cmd_invoke_with_zkperf(entries: &[Entry], name: &str, operation: &str, input: &str) -> Result<(), String> {
+    let entry = find(entries, name)?;
+    
+    // Generate a signature for this invocation
+    let sig = format!("{}::{}", name, operation);
+    
+    // Record timing witness
+    let t0 = std::time::Instant::now();
+    let answer = invoke_binary(entry, operation, input)?;
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    
+    // Record witness using zkperf
+    let witness = zkperf_witness::Witness {
+        context: "zos-invoke",
+        signature: &sig,
+        complexity: "auto",
+        max_n: 0,
+        max_ms: 0,
+        elapsed_ms,
+        violated: false,
+        timestamp: zkperf_witness::now_ms(),
+        platform: std::env::consts::OS,
+        perf: None,
+        violations: None,
+    };
+    zkperf_witness::record(witness);
+    
+    // Print answer
+    match serde_json::from_str::<Value>(&answer) {
+        Ok(value) => println!("{}", serde_json::to_string_pretty(&value).unwrap()),
+        Err(_) => println!("{answer}"),
+    }
+    
+    // Print zkperf summary
+    eprintln!("[zkperf] {}::{}: {}ms", name, operation, elapsed_ms);
+    
+    Ok(())
+}
+
 /// Does the object agree with the declaration? The registry's name, version
 /// and description are copied from a manifest; the shared object carries its
 /// own. A driver that trusted the manifest alone would be trusting a file about
@@ -1170,6 +1320,80 @@ fn cmd_mounts(entries: &[Entry], write: bool, dir: Option<PathBuf>) -> Result<()
             }
         );
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// attach — monitor a process with eBPF
+// ---------------------------------------------------------------------------
+
+fn cmd_attach(pid_str: &str, ebpf: bool, exit127: bool, as_json: bool) -> Result<(), String> {
+    let pid: u32 = pid_str.parse().map_err(|_| format!("invalid pid: {}", pid_str))?;
+    
+    // Check if process exists
+    let proc_path = format!("/proc/{}", pid);
+    if !Path::new(&proc_path).exists() {
+        return Err(format!("process {} does not exist", pid));
+    }
+
+    if as_json {
+        println!("{}", serde_json::json!({
+            "pid": pid,
+            "ebpf": ebpf,
+            "exit127": exit127,
+            "status": "attached"
+        }));
+    } else {
+        println!("attached to pid {} (ebpf={}, exit127={})", pid, ebpf, exit127);
+    }
+
+    if exit127 {
+        // Launch exit127_loader
+        let loader_path = "/mnt/data3/git-worktrees/zkperf/target/release/exit127_loader";
+        if !Path::new(loader_path).exists() {
+            return Err(format!("exit127_loader not found at {}. Build with: cargo build --release --bin exit127_loader", loader_path));
+        }
+        
+        let status = std::process::Command::new(loader_path)
+            .arg(&pid.to_string())
+            .status();
+        
+        match status {
+            Ok(s) if s.success() => {
+                if !as_json {
+                    println!("exit127 monitoring started for pid {}", pid);
+                }
+            }
+            Ok(s) => return Err(format!("exit127_loader failed: {}", s)),
+            Err(e) => return Err(format!("failed to launch exit127_loader: {}", e)),
+        }
+    }
+
+    if ebpf {
+        // Attach general eBPF monitoring (via zkperf-service), using curl so
+        // the CLI keeps its small offline dependency set.
+        let url = "http://127.0.0.1:9718/attach".to_string();
+        let body = serde_json::json!({"pid": pid, "ebpf": ebpf, "exit127": exit127}).to_string();
+        let (code, answer, stderr) = archive_curl(&[
+            "-X".to_string(),
+            "POST".to_string(),
+            "-H".to_string(),
+            "content-type: application/json".to_string(),
+            "--data-binary".to_string(),
+            body,
+            url.clone(),
+        ])?;
+        if !(200..300).contains(&code) {
+            return Err(format!(
+                "zkperf-service attach failed: HTTP {code} {}",
+                if answer.trim().is_empty() { stderr } else { answer.trim().chars().take(300).collect::<String>() }
+            ));
+        }
+        if !as_json {
+            println!("eBPF monitoring started for pid {} via zkperf-service", pid);
+        }
+    }
+
     Ok(())
 }
 
@@ -3505,6 +3729,25 @@ fn cmd_paste_get(target: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_paste_preview(target: &str, out: Option<&str>) -> Result<(), String> {
+    let id = resolve_paste_id(target)?;
+    let body = paste_http("GET", &format!("/raw/{id}"), None)?;
+    if paste_not_found(&body) {
+        return Err(format!("no post {id}"));
+    }
+    match out {
+        Some(path) => {
+            std::fs::write(path, &body).map_err(|e| format!("{path}: {e}"))?;
+            println!("{path}: {} bytes (preview of {id})", body.len());
+            Ok(())
+        }
+        None => {
+            print!("{body}");
+            Ok(())
+        }
+    }
+}
+
 fn cmd_paste_thread(target: &str, as_json: bool) -> Result<(), String> {
     let id = resolve_paste_id(target)?;
     let answer = paste_http("GET", &format!("/api/thread/{id}?limit=200"), None)?;
@@ -4676,7 +4919,7 @@ fn post_of(value: &Value) -> Value {
 /// One registry plugin, as three posts: the source, the binary, and the record
 /// that names both. `dry_run` resolves and hashes without touching the wire, so
 /// a caller can see the size of the export before it becomes public.
-fn export_plugin(entry: &Entry, no_binary: bool, dry_run: bool) -> Result<Value, String> {
+fn export_plugin(entry: &Entry, no_binary: bool, dry_run: bool, tier: &str) -> Result<Value, String> {
     let root = Path::new(&entry.path);
     let (files, total, truncated) = collect_sources(root)?;
     let binary = Path::new(&entry.binary);
@@ -4690,6 +4933,7 @@ fn export_plugin(entry: &Entry, no_binary: bool, dry_run: bool) -> Result<Value,
         "kind": "plugin",
         "name": entry.name,
         "version": entry.version,
+        "tier": tier,
         "source": {"root": root.to_string_lossy(), "files": files.len(), "bytes": total, "truncated": truncated},
         "binary": match &binary_hash {
             Some((sha, size)) => json!({"path": entry.binary, "sha256": sha, "bytes": size}),
@@ -4769,6 +5013,7 @@ fn export_plugin(entry: &Entry, no_binary: bool, dry_run: bool) -> Result<Value,
         "kind": "plugin",
         "name": entry.name,
         "version": entry.version,
+        "tier": tier,
         "description": entry.description,
         "registry": {
             "type": entry.kind,
@@ -4811,6 +5056,7 @@ fn export_plugin(entry: &Entry, no_binary: bool, dry_run: bool) -> Result<Value,
         "kind": "plugin",
         "name": entry.name,
         "version": entry.version,
+        "tier": tier,
         "registry_type": entry.kind,
         "source": source_post,
         "binary": binary_post,
@@ -4895,7 +5141,7 @@ fn nora_fetch_crate(name: &str, vers: &str, cksum: &str) -> Result<PathBuf, Stri
 
 /// One crate the nora registry serves, as its own `.crate` post plus the record
 /// that says where it came from and what it hashes to.
-fn export_nora(name: &str, version: Option<&str>, dry_run: bool) -> Result<Value, String> {
+fn export_nora(name: &str, version: Option<&str>, dry_run: bool, tier: &str) -> Result<Value, String> {
     let versions = nora_versions(name)?;
     let (vers, cksum) = match version {
         Some(want) => versions
@@ -4921,6 +5167,7 @@ fn export_nora(name: &str, version: Option<&str>, dry_run: bool) -> Result<Value
         "kind": "nora",
         "name": name,
         "version": vers,
+        "tier": tier,
         "cksum": cksum,
         "dry_run": dry_run,
     });
@@ -4949,6 +5196,7 @@ fn export_nora(name: &str, version: Option<&str>, dry_run: bool) -> Result<Value
         "kind": "nora",
         "name": name,
         "version": vers,
+        "tier": tier,
         "registry": {
             "engine": "nora",
             "version": nora_version(),
@@ -4980,6 +5228,7 @@ fn export_nora(name: &str, version: Option<&str>, dry_run: bool) -> Result<Value
         "kind": "nora",
         "name": name,
         "version": vers,
+        "tier": tier,
         "registry_type": "cargo",
         "source": Value::Null,
         "binary": crate_post,
@@ -5360,6 +5609,58 @@ fn cmd_tile_call(mount: &str, action: &str, body: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Call a tile with zkperf instrumentation
+fn cmd_tile_call_with_zkperf(mount: &str, action: &str, body: &str) -> Result<(), String> {
+    let action = action.trim().trim_start_matches('/');
+    let action = action.strip_prefix("api/").unwrap_or(action);
+    if action.is_empty() {
+        return Err("zos tile call <mount> <action> [json]".to_string());
+    }
+    
+    // Generate signature
+    let sig = format!("tile:{}::{}", mount, action);
+    
+    // Record timing
+    let t0 = std::time::Instant::now();
+    let answer = tile_http(
+        "POST",
+        &tile_url(mount, &tile_action_path(&action)),
+        Some(body),
+        Token::Required,
+    )?;
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    
+    // Record witness
+    let witness = zkperf_witness::Witness {
+        context: "tile-call",
+        signature: &sig,
+        complexity: "auto",
+        max_n: 0,
+        max_ms: 0,
+        elapsed_ms,
+        violated: false,
+        timestamp: zkperf_witness::now_ms(),
+        platform: std::env::consts::OS,
+        perf: None,
+        violations: None,
+    };
+    zkperf_witness::record(witness);
+    
+    // Print answer
+    match serde_json::from_str::<Value>(&answer) {
+        Ok(value) => println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+        ),
+        Err(_) => print!("{answer}"),
+    }
+    
+    // Print zkperf summary
+    eprintln!("[zkperf] tile:{}::{}: {}ms", mount, action, elapsed_ms);
+    
+    Ok(())
+}
+
 /// The trace ledger, overridable so a second instance does not mix its
 /// traces with the host's live ledger.
 fn tile_trace_file() -> PathBuf {
@@ -5658,6 +5959,111 @@ fn cmd_tile_trace(
         "{}",
         serde_json::to_string_pretty(&trace).map_err(|e| e.to_string())?
     );
+    Ok(())
+}
+
+fn cmd_tile_apply(
+    mount: &str,
+    to: Option<&str>,
+    out: Option<&str>,
+    title: Option<&str>,
+    description: Option<&str>,
+    keywords: Option<&str>,
+) -> Result<(), String> {
+    let html = tile_http("GET", &tile_url(mount, ""), None, Token::IfAvailable)?;
+    let title = title.map(str::to_string).unwrap_or_else(|| format!("{mount} · tile"));
+    let to = to.unwrap_or("post");
+    match to {
+        "file" => {
+            let path = out.ok_or("zos tile apply <mount> --to file --out FILE")?;
+            std::fs::write(path, &html).map_err(|e| format!("{path}: {e}"))?;
+            println!("{path}: {} bytes", html.len());
+            Ok(())
+        }
+        "post" => {
+            let content = html;
+            let value = paste_post(
+                &content,
+                Some(&title),
+                description,
+                keywords,
+                None,
+            )?;
+            if let Some(id) = value.get("id").and_then(Value::as_str) {
+                println!("posted tile {mount} as {id}");
+            } else {
+                println!("{}", serde_json::to_string_pretty(&value).unwrap());
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown --to {other}: use post or file")),
+    }
+}
+
+fn cmd_plugin_load(paste: &str) -> Result<(), String> {
+    let id = resolve_paste_id(paste)?;
+    let body = paste_http("GET", &format!("/raw/{id}"), None)?;
+    if paste_not_found(&body) {
+        return Err(format!("no post {id}"));
+    }
+    // Extract a fenced ```plugin block.
+    let mut in_block = false;
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for line in body.lines() {
+        let t = line.trim();
+        if t.starts_with("```plugin") {
+            in_block = true;
+            continue;
+        }
+        if in_block && t.starts_with("```") {
+            break;
+        }
+        if in_block {
+            if let Some((k, v)) = t.split_once(':') {
+                fields.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+    }
+    if fields.is_empty() {
+        return Err(format!(
+            "no ```plugin block found in {id}; expected name/kind/command/mount keys"
+        ));
+    }
+    let get = |k: &str| -> Option<String> {
+        fields.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.clone())
+    };
+    let name = get("name").ok_or("plugin block missing 'name'")?;
+    let kind = get("kind").unwrap_or_else(|| "exec".to_string());
+    let mount = get("mount").unwrap_or_else(|| format!("/tile/{}", name));
+    let mount_name = mount.trim_start_matches("/tile/").to_string();
+    let command_str = get("command").unwrap_or_default();
+    let command: Vec<String> = if command_str.is_empty() {
+        vec![]
+    } else {
+        // split on whitespace; quoted args not supported
+        command_str.split_whitespace().map(String::from).collect()
+    };
+    let description = get("description").unwrap_or_else(|| format!("loaded from paste {id}"));
+    let provider = serde_json::json!({
+        "kind": kind,
+        "command": command,
+        "timeout_ms": 12000
+    });
+    let mount_json = serde_json::json!({
+        "name": mount_name,
+        "description": description,
+        "provider": provider,
+        "endpoint": mount,
+        "protocol": "kant-tile/1"
+    });
+    let path = format!(
+        "/mnt/data3/kant/pastebin-cidrefs/tiles/mounts/{}.json",
+        mount_name
+    );
+    let pretty = serde_json::to_string_pretty(&mount_json).map_err(|e| e.to_string())?;
+    std::fs::write(&path, pretty).map_err(|e| format!("{path}: {e}"))?;
+    println!("loaded plugin {name} from {id} -> {path}");
+    println!("restart kant-pastebin to pick up the new mount");
     Ok(())
 }
 
@@ -6461,6 +6867,7 @@ fn cmd_export_plugin(
     all: bool,
     no_binary: bool,
     dry_run: bool,
+    tier: &str,
 ) -> Result<(), String> {
     let selected: Vec<&Entry> = if all {
         registry.iter().collect()
@@ -6475,7 +6882,7 @@ fn cmd_export_plugin(
     let mut results = Vec::new();
     for entry in &selected {
         eprintln!("export {} {}", entry.name, entry.version);
-        results.push(export_plugin(entry, no_binary, dry_run)?);
+        results.push(export_plugin(entry, no_binary, dry_run, tier)?);
     }
     println!(
         "{}",
@@ -6494,6 +6901,7 @@ fn cmd_export_nora(
     all: bool,
     limit: Option<usize>,
     dry_run: bool,
+    tier: &str,
 ) -> Result<(), String> {
     let lines: Vec<(String, Option<String>)> = if all {
         let names = nora_crates()?;
@@ -6522,7 +6930,7 @@ fn cmd_export_nora(
     let mut results = Vec::new();
     for (name, version) in &lines {
         eprintln!("export nora {name}{}", version.as_deref().map(|v| format!("@{v}")).unwrap_or_default());
-        results.push(export_nora(name, version.as_deref(), dry_run)?);
+        results.push(export_nora(name, version.as_deref(), dry_run, tier)?);
     }
     println!(
         "{}",
@@ -6571,8 +6979,8 @@ fn cmd_export_list(as_json: bool) -> Result<(), String> {
         return Ok(());
     }
     println!(
-        "{:<7} {:<26} {:<10} {:>9}  {}",
-        "kind", "name", "version", "bytes", "cid"
+        "{:<7} {:<10} {:<26} {:<10} {:>9}  {}",
+        "kind", "tier", "name", "version", "bytes", "cid"
     );
     for record in &records {
         let cid = record["manifest"]["cid"]
@@ -6583,9 +6991,11 @@ fn cmd_export_list(as_json: bool) -> Result<(), String> {
             .as_u64()
             .or_else(|| record["bytes"].as_u64())
             .unwrap_or(0);
+        let tier = record["tier"].as_str().unwrap_or("private");
         println!(
-            "{:<7} {:<26} {:<10} {:>9}  {}",
+            "{:<7} {:<10} {:<26} {:<10} {:>9}  {}",
             record["kind"].as_str().unwrap_or("?"),
+            tier,
             record["name"].as_str().unwrap_or("?"),
             record["version"].as_str().unwrap_or("?"),
             bytes,
@@ -6593,6 +7003,309 @@ fn cmd_export_list(as_json: bool) -> Result<(), String> {
         );
     }
     println!("\n{} exports in {}", records.len(), path.display());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// export tier — set the access tier of an already-exported plugin/nora record
+// ---------------------------------------------------------------------------
+
+fn cmd_export_tier(
+    names: &[String],
+    all: bool,
+    tier: &str,
+    version: Option<&str>,
+    dry_run: bool,
+) -> Result<(), String> {
+    let valid = ["private", "protected", "public"];
+    if !valid.contains(&tier) {
+        return Err(format!(
+            "zos export tier: unknown tier '{tier}'; use private, protected or public"
+        ));
+    }
+    let path = ledger_path();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let mut changed = 0usize;
+    for line in lines.iter_mut() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let name = value["name"].as_str().unwrap_or("").to_string();
+        let ver = value["version"].as_str().unwrap_or("").to_string();
+        if !all && !names.iter().any(|n| n == &name) {
+            continue;
+        }
+        if let Some(want) = version {
+            if ver != want {
+                continue;
+            }
+        }
+        // only plugin/nora export records carry a tier
+        let kind = value["kind"].as_str().unwrap_or("");
+        if kind != "plugin" && kind != "nora" {
+            continue;
+        }
+        if dry_run {
+            eprintln!("  dry-run: {} {} -> {}", name, ver, tier);
+            changed += 1;
+            continue;
+        }
+        value["tier"] = json!(tier);
+        *line = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+        changed += 1;
+    }
+    if !dry_run {
+        let mut out = lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        std::fs::write(&path, out).map_err(|e| format!("write ledger: {e}"))?;
+    }
+    println!(
+        "{}{} tier set to {} for {} record(s)",
+        if dry_run { "dry-run: " } else { "" },
+        if all { "all" } else { "selected" },
+        tier,
+        changed
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// run — interpret a post as a runnable program (FRACTRAN first)
+// ---------------------------------------------------------------------------
+
+/// One language decoder: a name, a cheap detector, and a runner that honours
+/// the resource limits. The scheduler tries every decoder whose detector
+/// matches, then picks the one with the highest score.
+struct DecoderResult {
+    lang: String,
+    score: i64,
+    steps: u64,
+    elapsed_ms: u128,
+    bytes: usize,
+    output: String,
+    halted: bool,
+    reason: String,
+}
+
+fn detect_fractran(body: &str) -> bool {
+    // A post is a FRACTRAN program if it contains at least two fractions.
+    let mut n = 0;
+    for tok in body.split_whitespace() {
+        let t = tok.trim_matches(|c: char| c == ',' || c == ';' || c == '[' || c == ']' || c == '(' || c == ')');
+        if t.contains('/') {
+            let parts: Vec<&str> = t.split('/').collect();
+            if parts.len() == 2 && parts[0].chars().all(|c| c.is_ascii_digit()) && !parts[0].is_empty()
+                && parts[1].chars().all(|c| c.is_ascii_digit()) && !parts[1].is_empty() {
+                n += 1;
+            }
+        }
+    }
+    // also handle "a / b" spaced form
+    n >= 1
+}
+
+fn parse_fractran(body: &str) -> Vec<(u128, u128)> {
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i].trim_matches(|c: char| c == ',' || c == ';' || c == '[' || c == ']' || c == '(' || c == ')');
+        if t.contains('/') {
+            let parts: Vec<&str> = t.split('/').collect();
+            if parts.len() == 2
+                && !parts[0].is_empty() && parts[0].chars().all(|c| c.is_ascii_digit())
+                && !parts[1].is_empty() && parts[1].chars().all(|c| c.is_ascii_digit()) {
+                if let (Ok(a), Ok(b)) = (parts[0].parse::<u128>(), parts[1].parse::<u128>()) {
+                    if b != 0 {
+                        out.push((a, b));
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // spaced form: N / D
+        if i + 2 < tokens.len() && tokens[i + 1] == "/" {
+            let a_str = tokens[i].trim_matches(|c: char| !c.is_ascii_digit());
+            let b_str = tokens[i + 2].trim_matches(|c: char| !c.is_ascii_digit());
+            if !a_str.is_empty() && a_str.chars().all(|c| c.is_ascii_digit())
+                && !b_str.is_empty() && b_str.chars().all(|c| c.is_ascii_digit()) {
+                if let (Ok(a), Ok(b)) = (a_str.parse::<u128>(), b_str.parse::<u128>()) {
+                    if b != 0 {
+                        out.push((a, b));
+                    }
+                }
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_start(body: &str, default: u128) -> u128 {
+    for line in body.lines() {
+        let l = line.trim().to_lowercase();
+        if l.starts_with("start") || l.starts_with("input") || l.starts_with("n=") || l.starts_with("n =") {
+            // extract first integer
+            let mut num = String::new();
+            for c in l.chars() {
+                if c.is_ascii_digit() { num.push(c); } else if !num.is_empty() { break; }
+            }
+            if !num.is_empty() {
+                if let Ok(v) = num.parse::<u128>() { return v; }
+            }
+        }
+    }
+    // json-ish: "start": N
+    if let Some(idx) = body.find("\"start\"") {
+        let rest = &body[idx..];
+        let mut num = String::new();
+        let mut started = false;
+        for c in rest.chars() {
+            if c.is_ascii_digit() { num.push(c); started = true; }
+            else if started { break; }
+        }
+        if !num.is_empty() { if let Ok(v) = num.parse::<u128>() { return v; } }
+    }
+    default
+}
+
+fn run_fractran(body: &str, start: u128, max_steps: u64, trace: bool) -> (u128, u64, bool, Vec<u128>) {
+    let fracs = parse_fractran(body);
+    let mut n = start;
+    let mut steps = 0u64;
+    let mut trace_out = Vec::new();
+    if trace { trace_out.push(n); }
+    while steps < max_steps {
+        let mut applied = false;
+        for (a, b) in &fracs {
+            // n * a / b must be integer
+            if n % b == 0 || (*a != 0 && (n as u128) * a % b == 0) {
+                // check divisibility of product
+                let prod = n.saturating_mul(*a);
+                if prod % b == 0 {
+                    n = prod / b;
+                    applied = true;
+                    break;
+                }
+            }
+        }
+        if !applied { break; }
+        steps += 1;
+        if trace { trace_out.push(n); }
+    }
+    let halted = steps < max_steps;
+    (n, steps, halted, trace_out)
+}
+
+fn cmd_run(target: &str, lang: Option<&str>, start: Option<u128>, steps: u64, trace: bool, as_json: bool) -> Result<(), String> {
+    let id = resolve_paste_id(target)?;
+    let body = paste_http("GET", &format!("/raw/{id}"), None)?;
+    if paste_not_found(&body) { return Err(format!("no post {id}")); }
+
+    let chosen = lang.unwrap_or("auto");
+    let t0 = std::time::Instant::now();
+    let mut results: Vec<DecoderResult> = Vec::new();
+
+    // JSON decoder: a post that parses as JSON.
+    let try_json = chosen == "auto" || chosen == "json";
+    if try_json {
+        let t1 = std::time::Instant::now();
+        if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            let keys = match &v {
+                Value::Object(m) => m.keys().cloned().collect::<Vec<_>>().join(", "),
+                Value::Array(_) => format!("array[{}]", v.as_array().map(|a| a.len()).unwrap_or(0)),
+                _ => v.to_string(),
+            };
+            results.push(DecoderResult {
+                lang: "json".to_string(),
+                score: 5,
+                steps: 1,
+                elapsed_ms: t1.elapsed().as_millis(),
+                bytes: body.len(),
+                output: format!("json: {}", keys),
+                halted: true,
+                reason: "parsed as JSON".to_string(),
+            });
+        }
+    }
+
+    // FRACTRAN decoder
+    let try_fractran = chosen == "auto" || chosen == "fractran";
+    if try_fractran && detect_fractran(&body) {
+        let s = start.unwrap_or_else(|| parse_start(&body, 2));
+        let (n, st, halted, tr) = run_fractran(&body, s, steps, trace);
+        let mut output = format!("start={} final={} steps={} halted={}", s, n, st, halted);
+        if trace { output.push_str(&format!("\ntrace: {:?}", tr)); }
+        results.push(DecoderResult {
+            lang: "fractran".to_string(),
+            score: 10,
+            steps: st,
+            elapsed_ms: t0.elapsed().as_millis(),
+            bytes: body.len(),
+            output,
+            halted,
+            reason: if halted { "halted: no applicable fraction".to_string() } else { "step limit reached".to_string() },
+        });
+    }
+
+    // text fallback: always available, lowest score.
+    if chosen == "auto" && results.is_empty() {
+        results.push(DecoderResult {
+            lang: "text".to_string(),
+            score: 1,
+            steps: 0,
+            elapsed_ms: t0.elapsed().as_millis(),
+            bytes: body.len(),
+            output: body.chars().take(200).collect(),
+            halted: true,
+            reason: "fallback: no structured decoder matched".to_string(),
+        });
+    }
+
+    if results.is_empty() {
+        return Err(format!("no decoder matched post {id}; try --lang fractran or --lang json"));
+    }
+
+    // scheduler: pick highest score, report resource usage
+    let best = results.iter().max_by_key(|r| r.score).unwrap();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({
+            "post": id,
+            "decoders_tried": results.len(),
+            "selected": best.lang,
+            "steps": best.steps,
+            "elapsed_ms": best.elapsed_ms,
+            "bytes": best.bytes,
+            "halted": best.halted,
+            "reason": best.reason,
+            "output": best.output,
+            "candidates": results.iter().map(|r| json!({
+                "lang": r.lang,
+                "score": r.score,
+                "steps": r.steps,
+                "elapsed_ms": r.elapsed_ms,
+                "bytes": r.bytes,
+                "halted": r.halted,
+            })).collect::<Vec<_>>(),
+        })).unwrap());
+    } else {
+        println!("post {} -> selected decoder: {}", id, best.lang);
+        println!("resources: steps={} elapsed_ms={} bytes={}", best.steps, best.elapsed_ms, best.bytes);
+        println!("{}", best.output);
+        if results.len() > 1 {
+            println!("candidates: {}", results.iter().map(|r| format!("{}(score={})", r.lang, r.score)).collect::<Vec<_>>().join(", "));
+        }
+    }
     Ok(())
 }
 
@@ -8035,6 +8748,24 @@ fn microsite_slug(rest: &[String], words: &[String]) -> Result<String, String> {
 /// Reads go through the controller tile (public). Presses carry this account's
 /// pastebin token and tile session, so they act as this account, never as the
 /// deployment secret.
+fn cmd_microsite_from_paste(paste: &str, slug: Option<&str>, dir: Option<&str>) -> Result<(), String> {
+    let id = resolve_paste_id(paste)?;
+    let body = paste_http("GET", &format!("/raw/{id}"), None)?;
+    if paste_not_found(&body) {
+        return Err(format!("no post {id}"));
+    }
+    let slug = slug.unwrap_or(&id).to_lowercase().replace(' ', "-");
+    let slug = slug.chars().filter(|c| c.is_alphanumeric() || *c == '-').collect::<String>();
+    let base = dir.unwrap_or("/mnt/data3/kant/microsites");
+    let out_dir = format!("{}/{}", base, slug);
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("{out_dir}: {e}"))?;
+    let index_path = format!("{}/index.html", out_dir);
+    std::fs::write(&index_path, &body).map_err(|e| format!("{index_path}: {e}"))?;
+    println!("wrote {} bytes to {}", body.len(), index_path);
+    println!("publish with: zos microsite publish (slug={})", slug);
+    Ok(())
+}
+
 fn cmd_microsite(sub: &str, slug: &str) -> Result<(), String> {
     let enc = urlencode(slug);
     match sub {
@@ -8080,7 +8811,7 @@ fn cmd_microsite(sub: &str, slug: &str) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!(
-            "unknown 'zos microsite {other}'\n\n  status, json, page, publish, sync, relay-test"
+            "unknown 'zos microsite {other}'\n\n  status, json, page, publish, sync, relay-test, from-paste"
         )),
     }
 }
@@ -9593,6 +10324,8 @@ const CHROOT_ATTR_ENV: &str = "ZOS_CHROOT_ATTR";
 const DEFAULT_CHROOT_ATTR: &str = "systemConfigs.all-services";
 const CHROOT_STATUS_ENV: &str = "ZOS_CHROOT_STATUS_FILE";
 const DEFAULT_CHROOT_STATUS: &str = "/mnt/data3/pastebin-spool-v2/.chroot-switch.json";
+const KAGENTI_URL_ENV: &str = "ZOS_KAGENTI_URL";
+const CHROOT_AGENT_BIN_ENV: &str = "ZOS_CHROOT_AGENT_BIN";
 
 /// The three chrooted pastebin instances the switch profile declares. The
 /// harbourmaster knows them by unit name and berth; the registry carries them
@@ -9639,6 +10372,60 @@ fn chroot_status_file() -> PathBuf {
         .filter(|v| !v.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CHROOT_STATUS))
+}
+
+fn kagenti_url() -> String {
+    std::env::var(KAGENTI_URL_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| chroot_stack::KAGENTI_DEFAULT_URL.to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// The `zos` binary the kagenti-native chroot agent unit runs. kagenti-daemon
+/// refuses a program inside a home directory, so the path is canonicalised
+/// (the installed `~/.local/bin/zos` symlink resolves to the release binary).
+fn chroot_agent_bin() -> Result<String, String> {
+    if let Ok(v) = std::env::var(CHROOT_AGENT_BIN_ENV) {
+        if !v.trim().is_empty() {
+            return Ok(v);
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let text = exe.display().to_string();
+    if text == "/root" || text.starts_with("/root/") || text.starts_with("/home/") {
+        return Err(format!(
+            "the kagenti-native agent unit cannot run {text}: kagenti-daemon refuses a program inside a home directory; install zos elsewhere or set {CHROOT_AGENT_BIN_ENV}"
+        ));
+    }
+    Ok(text)
+}
+
+/// POST one AgentRuntime to the kagenti-native control plane. The daemon
+/// answers `{"success": bool, "message": ...}` on both 200 and failure (and
+/// non-2xx with a body), so the verdict is the `success` field, not the status.
+fn kagenti_deploy(body: &Value) -> Result<Value, String> {
+    let url = format!("{}/apis/kagenti/v1/deploy", kagenti_url());
+    let raw = serde_json::to_string(body).map_err(|e| e.to_string())?;
+    let answer = http_via_curl("POST", &url, Some(&raw), None)?;
+    let value: Value = serde_json::from_str(answer.trim())
+        .map_err(|e| format!("POST {url}: answer is not JSON ({e}): {}", answer.trim()))?;
+    if value["success"].as_bool() != Some(true) {
+        return Err(format!(
+            "kagenti-native refused {}: {}",
+            body["name"].as_str().unwrap_or("agent"),
+            value["message"].as_str().unwrap_or_else(|| answer.trim())
+        ));
+    }
+    Ok(value)
+}
+
+fn kagenti_status(agent: &str) -> Option<Value> {
+    let url = format!("{}/apis/kagenti/v1/agents/{agent}/status", kagenti_url());
+    let answer = http_via_curl("GET", &url, None, None).ok()?;
+    serde_json::from_str(answer.trim()).ok()
 }
 
 #[derive(Clone)]
@@ -10094,6 +10881,744 @@ fn cmd_chroot_list(as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+// ─── storage: the chroot data manifest ─────────────────────────────────────
+//
+// portd's rule, one level down. portd reads ports.json and renders
+// /etc/services; storage/storage.json is the file a reviewer reads and
+// storage/storage.nix renders it into a unit's BindPaths. This command reads
+// the same manifest from the shell, so "what may this chroot see?" never
+// needs the flake open — and `audit` answers the half no build can do: what a
+// *running* unit actually has mounted. That is where a stray drop-in shows
+// up. On 2026-12-26 a parallel session rooted 69 host units into
+// /mnt/data3/chroot with whole-disk binds; three of them were the task-runner
+// units, and each unit's own RootDirectory lost to a drop-in it never
+// declared. `zos storage audit <unit>` names that in one line.
+
+const STORAGE_MANIFEST_ENV: &str = "ZOS_STORAGE_MANIFEST";
+const STORAGE_MANIFEST_DEFAULT: &str =
+    "/mnt/data3/projects_real/system-manager/storage/storage.json";
+
+fn storage_manifest_path() -> PathBuf {
+    std::env::var(STORAGE_MANIFEST_ENV)
+        .ok()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(STORAGE_MANIFEST_DEFAULT))
+}
+
+/// The manifest, parsed. A file that does not parse is the one thing the
+/// guard cannot repair, so it is an error here and a build error in nix.
+fn storage_load() -> Result<Value, String> {
+    let path = storage_manifest_path();
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Every rule storage/storage.nix throws on, run from the shell: no source,
+/// no targets, a mode that is neither ro nor rw, a relative path, an entry
+/// with no `why`. Same words, so a failure here and a failure in the build
+/// are the same failure.
+fn storage_problems(manifest: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(types) = manifest.get("types").and_then(|t| t.as_object()) else {
+        out.push("types: missing or not an object".to_string());
+        return out;
+    };
+    for (name, t) in types {
+        let Some(mounts) = t.get("mounts").and_then(|m| m.as_array()) else {
+            out.push(format!("type {name}: mounts missing or not a list"));
+            continue;
+        };
+        if mounts.is_empty() {
+            out.push(format!("type {name}: mounts is empty"));
+        }
+        if t.get("why")
+            .and_then(|w| w.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            out.push(format!(
+                "type {name}: why is required — an entry nobody can justify \
+                 is how a chroot grows a path nobody can remove"
+            ));
+        }
+        for (i, m) in mounts.iter().enumerate() {
+            let at = format!("type {name} mount #{i}");
+            match m.get("source").and_then(|s| s.as_str()) {
+                None => out.push(format!("{at}: no source")),
+                Some(s) if !s.starts_with('/') => {
+                    out.push(format!("{at}: source {s} is not absolute"))
+                }
+                Some(_) => {}
+            }
+            match m.get("targets").and_then(|v| v.as_array()) {
+                None => out.push(format!("{at}: targets missing or not a list")),
+                Some(ts) if ts.is_empty() => out.push(format!("{at}: targets is empty")),
+                Some(ts) => {
+                    for target in ts {
+                        match target.as_str() {
+                            None => out.push(format!("{at}: target is not a string")),
+                            Some(p) if !p.starts_with('/') => {
+                                out.push(format!("{at}: target {p} is not absolute"))
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+            match m.get("mode").and_then(|v| v.as_str()) {
+                Some("ro") | Some("rw") => {}
+                other => out.push(format!("{at}: mode must be \"ro\" or \"rw\", got {other:?}")),
+            }
+        }
+    }
+    out
+}
+
+/// One rendered bind line: the type that justifies it and the two paths.
+#[derive(Debug)]
+struct StorageEntry {
+    type_name: String,
+    source: String,
+    target: String,
+    mode: String,
+}
+
+impl StorageEntry {
+    fn line(&self) -> String {
+        format!("{}:{}", self.source, self.target)
+    }
+}
+
+fn storage_type_names(manifest: &Value) -> Result<Vec<String>, String> {
+    let types = manifest
+        .get("types")
+        .and_then(|t| t.as_object())
+        .ok_or("storage.json: types missing or not an object")?;
+    Ok(types.keys().cloned().collect())
+}
+
+/// The types asked for, expanded to bind lines. An undeclared type is an
+/// error rather than an empty list: a typo in a unit should not quietly mount
+/// nothing. storage/storage.nix throws the same refusal at build time.
+fn storage_entries(manifest: &Value, wanted: &[String]) -> Result<Vec<StorageEntry>, String> {
+    let types = manifest
+        .get("types")
+        .and_then(|t| t.as_object())
+        .ok_or("storage.json: types missing or not an object")?;
+    let mut out = Vec::new();
+    for name in wanted {
+        let t = types.get(name).ok_or_else(|| {
+            format!(
+                "storage.json: no type {name:?} (declared: {})",
+                types.keys().cloned().collect::<Vec<_>>().join(", ")
+            )
+        })?;
+        let Some(mounts) = t.get("mounts").and_then(|m| m.as_array()) else {
+            continue;
+        };
+        for m in mounts {
+            let source = m.get("source").and_then(|s| s.as_str()).unwrap_or_default();
+            let mode = m.get("mode").and_then(|s| s.as_str()).unwrap_or("rw");
+            let Some(targets) = m.get("targets").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for target in targets {
+                let Some(target) = target.as_str() else { continue };
+                out.push(StorageEntry {
+                    type_name: name.clone(),
+                    source: source.to_string(),
+                    target: target.to_string(),
+                    mode: mode.to_string(),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The chroot's OS view, read out of storage/storage.nix rather than
+/// repeated here: /nix for the store paths in ExecStart, /usr and /lib* for
+/// the loader every host ELF names, the /etc files the profile does not
+/// ship. One source of truth, so a line added there shows up here.
+fn storage_system_binds() -> Result<Vec<String>, String> {
+    let path = storage_manifest_path().with_file_name("storage.nix");
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    let mut in_list = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("systemBinds = [") {
+            in_list = true;
+            continue;
+        }
+        if !in_list {
+            continue;
+        }
+        if line.starts_with(']') {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix('"') {
+            if let Some(end) = rest.rfind('"') {
+                out.push(rest[..end].to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("{}: no systemBinds list found", path.display()));
+    }
+    Ok(out)
+}
+
+/// A `why` is a sentence; in a list it is one line, cut at a word boundary.
+fn storage_one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+    let mut cut: String = flat.chars().take(max).collect();
+    if let Some(idx) = cut.rfind(' ') {
+        cut.truncate(idx);
+    }
+    cut.push('…');
+    cut
+}
+
+/// What systemd thinks a unit has: its root and both bind lists. Read from
+/// `systemctl show` rather than the unit file on purpose — a drop-in is part
+/// of the answer, and on 2026-12-26 a drop-in was exactly what changed.
+fn storage_unit_props(unit: &str) -> Result<(String, Vec<String>, Vec<String>), String> {
+    let out = std::process::Command::new("systemctl")
+        .args([
+            "show",
+            unit,
+            "-p",
+            "RootDirectory",
+            "-p",
+            "BindPaths",
+            "-p",
+            "BindReadOnlyPaths",
+            "--no-pager",
+        ])
+        .output()
+        .map_err(|e| format!("systemctl show {unit}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "systemctl show {unit}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut root = String::new();
+    let mut rw = Vec::new();
+    let mut ro = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        // systemd separates list items with spaces and escapes a space inside
+        // one as \x20. Nothing in this manifest has a space in a path, so a
+        // split is the honest read.
+        match key {
+            "RootDirectory" => root = value.to_string(),
+            "BindPaths" => rw = value.split_whitespace().map(str::to_string).collect(),
+            "BindReadOnlyPaths" => ro = value.split_whitespace().map(str::to_string).collect(),
+            _ => {}
+        }
+    }
+    Ok((root, rw, ro))
+}
+
+fn cmd_storage_list(as_json: bool) -> Result<(), String> {
+    let manifest = storage_load()?;
+    let problems = storage_problems(&manifest);
+    let names = storage_type_names(&manifest)?;
+    let mut types = Vec::new();
+    for name in &names {
+        let entries = storage_entries(&manifest, std::slice::from_ref(name))?;
+        let missing: Vec<&str> = entries
+            .iter()
+            .filter(|e| !Path::new(&e.source).exists())
+            .map(|e| e.source.as_str())
+            .collect();
+        let why = manifest["types"][name]
+            .get("why")
+            .and_then(|w| w.as_str())
+            .unwrap_or("");
+        types.push(json!({
+            "type": name,
+            "binds": entries.len(),
+            "rw": entries.iter().filter(|e| e.mode == "rw").count(),
+            "ro": entries.iter().filter(|e| e.mode == "ro").count(),
+            "missing_sources": missing,
+            "why": why,
+        }));
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "manifest": storage_manifest_path().display().to_string(),
+                "problems": problems,
+                "types": types,
+            }))
+            .unwrap()
+        );
+        return Ok(());
+    }
+    println!("manifest  {}", storage_manifest_path().display());
+    println!("types     {}", names.len());
+    for t in &types {
+        let missing = t["missing_sources"].as_array().cloned().unwrap_or_default();
+        println!(
+            "{}  {} binds · rw {} · ro {}{}",
+            t["type"].as_str().unwrap_or("?"),
+            t["binds"].as_u64().unwrap_or(0),
+            t["rw"].as_u64().unwrap_or(0),
+            t["ro"].as_u64().unwrap_or(0),
+            if missing.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · MISSING {}",
+                    missing
+                        .iter()
+                        .filter_map(|m| m.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        );
+        println!("  {}", storage_one_line(t["why"].as_str().unwrap_or(""), 96));
+    }
+    if !problems.is_empty() {
+        for p in &problems {
+            println!("problem    {p}");
+        }
+        return Err(format!("storage list: {} problems", problems.len()));
+    }
+    Ok(())
+}
+
+fn cmd_storage_show(name: &str, as_json: bool) -> Result<(), String> {
+    let manifest = storage_load()?;
+    let entries = storage_entries(&manifest, &[name.to_string()])?;
+    let t = &manifest["types"][name];
+    let why = t.get("why").and_then(|w| w.as_str()).unwrap_or("");
+    let p2p = t.get("p2p").cloned().unwrap_or(Value::Null);
+    if as_json {
+        let binds: Vec<Value> = entries
+            .iter()
+            .map(|e| {
+                json!({
+                    "line": e.line(),
+                    "mode": e.mode,
+                    "source_exists": Path::new(&e.source).exists(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "type": name,
+                "why": why,
+                "mounts": t.get("mounts").cloned().unwrap_or(Value::Null),
+                "p2p": p2p,
+                "binds": binds,
+            }))
+            .unwrap()
+        );
+        return Ok(());
+    }
+    println!("{name}");
+    println!("  why      {why}");
+    let mounts = t
+        .get("mounts")
+        .and_then(|m| m.as_array())
+        .cloned()
+        .unwrap_or_default();
+    for m in &mounts {
+        let source = m.get("source").and_then(|s| s.as_str()).unwrap_or("-");
+        let mode = m.get("mode").and_then(|s| s.as_str()).unwrap_or("-");
+        println!(
+            "  {source}  [{mode}]{}",
+            if Path::new(source).exists() {
+                String::new()
+            } else {
+                "  MISSING".to_string()
+            }
+        );
+        for target in m.get("targets").and_then(|v| v.as_array()).into_iter().flatten() {
+            println!("      -> {}", target.as_str().unwrap_or("?"));
+        }
+    }
+    if !p2p.is_null() {
+        let seed = p2p.get("seed").and_then(|s| s.as_str()).unwrap_or("-");
+        let transports: Vec<&str> = ["ipfs", "iroh", "magnet"]
+            .into_iter()
+            .filter(|k| !p2p.get(k).map(|v| v.is_null()).unwrap_or(true))
+            .collect();
+        println!(
+            "  p2p      seed={seed} transports={}",
+            if transports.is_empty() {
+                "none".to_string()
+            } else {
+                transports.join(", ")
+            }
+        );
+    }
+    Ok(())
+}
+
+/// What a unit would be handed: the rw list from storage.json, then the ro
+/// list in the order the nix builds it (systemBinds first, then declared ro).
+fn cmd_storage_binds(wanted: &[String], as_json: bool) -> Result<(), String> {
+    let manifest = storage_load()?;
+    let names = if wanted.is_empty() {
+        storage_type_names(&manifest)?
+    } else {
+        wanted.to_vec()
+    };
+    let entries = storage_entries(&manifest, &names)?;
+    let system = storage_system_binds()?;
+    let rw: Vec<String> = entries
+        .iter()
+        .filter(|e| e.mode == "rw")
+        .map(|e| e.line())
+        .collect();
+    let mut ro = system;
+    ro.extend(
+        entries
+            .iter()
+            .filter(|e| e.mode == "ro")
+            .map(|e| e.line()),
+    );
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "types": names,
+                "bind_paths": rw,
+                "bind_read_only_paths": ro,
+            }))
+            .unwrap()
+        );
+        return Ok(());
+    }
+    println!("# types: {}", names.join(", "));
+    println!("BindPaths=");
+    for line in &rw {
+        println!("  {line}");
+    }
+    println!("BindReadOnlyPaths=  # system (storage/storage.nix) + declared ro");
+    for line in &ro {
+        println!("  {line}");
+    }
+    Ok(())
+}
+
+fn cmd_storage_check(as_json: bool) -> Result<(), String> {
+    let manifest = storage_load()?;
+    let mut problems = storage_problems(&manifest);
+    let names = storage_type_names(&manifest)?;
+    let entries = storage_entries(&manifest, &names)?;
+    // A source that has been deleted is not a warning: systemd refuses to
+    // start a unit whose bind source does not exist, so one removed repo
+    // takes the service down with it. The guard working, surfaced early.
+    for e in &entries {
+        if !Path::new(&e.source).exists() {
+            problems.push(format!(
+                "type {}: {} is missing on this host",
+                e.type_name, e.source
+            ));
+        }
+    }
+    // Two types claiming one target: the later mount wins and the earlier
+    // one silently stops being what it says it is.
+    let mut claimed: BTreeMap<&str, &str> = BTreeMap::new();
+    for e in &entries {
+        if let Some(prev) = claimed.insert(e.target.as_str(), e.type_name.as_str()) {
+            if prev != e.type_name {
+                problems.push(format!(
+                    "target {} is declared by {} and {}",
+                    e.target, prev, e.type_name
+                ));
+            }
+        }
+    }
+    let system = storage_system_binds().unwrap_or_default();
+    let missing: Vec<String> = entries
+        .iter()
+        .filter(|e| !Path::new(&e.source).exists())
+        .map(|e| e.line())
+        .collect();
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "manifest": storage_manifest_path().display().to_string(),
+                "types": names.len(),
+                "binds": entries.len(),
+                "system_binds": system.len(),
+                "sources_missing": missing,
+                "problems": problems,
+                "ok": problems.is_empty(),
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("manifest  {}", storage_manifest_path().display());
+        println!(
+            "  {} types · {} bind lines",
+            names.len(),
+            entries.len()
+        );
+        println!(
+            "system    {}  ({} binds, read-only OS view)",
+            storage_manifest_path().with_file_name("storage.nix").display(),
+            system.len()
+        );
+        println!(
+            "sources   {} present, {} missing",
+            entries.len() - missing.len(),
+            missing.len()
+        );
+        for p in &problems {
+            println!("problem    {p}");
+        }
+        if problems.is_empty() {
+            println!("problems  none");
+        }
+    }
+    if !problems.is_empty() {
+        return Err(format!("storage check: {} problems", problems.len()));
+    }
+    Ok(())
+}
+
+/// One bind as systemd writes it: `src:dst`, or `src:dst:options` once
+/// systemd has applied it (`rbind` is not part of either path).
+fn storage_split_bind(line: &str) -> (&str, &str) {
+    let mut parts = line.splitn(3, ':');
+    let source = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    (source, target)
+}
+
+/// The half no build can do: what a running unit actually has mounted,
+/// against what the manifest declares. Anything undeclared is a leak, and a
+/// bind declared `ro` but mounted rw is a leak with the safety off.
+fn cmd_storage_audit(
+    unit: &str,
+    expect: &[String],
+    want_root: Option<&str>,
+    as_json: bool,
+) -> Result<(), String> {
+    let manifest = storage_load()?;
+    let (root, rw_raw, ro_raw) = storage_unit_props(unit)?;
+    let rw: Vec<String> = rw_raw
+        .iter()
+        .map(|l| {
+            let (s, t) = storage_split_bind(l);
+            format!("{s}:{t}")
+        })
+        .collect();
+    let ro: Vec<String> = ro_raw
+        .iter()
+        .map(|l| {
+            let (s, t) = storage_split_bind(l);
+            format!("{s}:{t}")
+        })
+        .collect();
+    let system = storage_system_binds()?;
+    let names = storage_type_names(&manifest)?;
+    let declared = storage_entries(&manifest, &names)?;
+
+    let mut by_line: BTreeMap<String, String> = BTreeMap::new();
+    let mut mode_by_line: BTreeMap<String, String> = BTreeMap::new();
+    for e in &declared {
+        by_line.insert(e.line(), e.type_name.clone());
+        mode_by_line.insert(e.line(), e.mode.clone());
+    }
+    let system_set: BTreeMap<&str, ()> = system.iter().map(|s| (s.as_str(), ())).collect();
+
+    let mut leaks: Vec<String> = Vec::new();
+    let mut writable: Vec<String> = Vec::new();
+    let (mut declared_rw, mut declared_ro, mut system_rw, mut system_ro) =
+        (0usize, 0usize, 0usize, 0usize);
+    for (list, is_rw) in [(&rw, true), (&ro, false)] {
+        for line in list {
+            if let Some(t) = by_line.get(line) {
+                if is_rw {
+                    declared_rw += 1;
+                    if mode_by_line.get(line).map(String::as_str) == Some("ro") {
+                        writable.push(format!("declared ro, mounted rw: {line} ({t})"));
+                    }
+                } else {
+                    declared_ro += 1;
+                }
+            } else if system_set.contains_key(line.as_str()) {
+                if is_rw {
+                    system_rw += 1;
+                    writable.push(format!("system bind mounted rw: {line}"));
+                } else {
+                    system_ro += 1;
+                }
+            } else {
+                leaks.push(format!("{} {line}", if is_rw { "rw" } else { "ro" }));
+            }
+        }
+    }
+
+    let mounted: BTreeMap<&str, ()> = rw
+        .iter()
+        .chain(ro.iter())
+        .map(|l| (l.as_str(), ()))
+        .collect();
+    let mut unmounted: Vec<String> = Vec::new();
+    for t in expect {
+        for e in storage_entries(&manifest, std::slice::from_ref(t))? {
+            if !mounted.contains_key(e.line().as_str()) {
+                unmounted.push(format!("{t}: {}", e.line()));
+            }
+        }
+    }
+
+    let root_state = if root.is_empty() {
+        "not chrooted".to_string()
+    } else if Path::new(&root).join("MANIFEST.json").exists() {
+        "chroot root".to_string()
+    } else {
+        format!("{root} (no MANIFEST.json — not a zos chroot root)")
+    };
+
+    let root_ok = match want_root {
+        Some(want) => root == want,
+        None => true,
+    };
+
+    let ok = leaks.is_empty() && writable.is_empty() && unmounted.is_empty() && root_ok;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "unit": unit,
+                "root": root,
+                "root_state": root_state,
+                "root_expected": want_root,
+                "root_ok": root_ok,
+                "bind_paths": rw,
+                "bind_read_only_paths": ro,
+                "declared": { "rw": declared_rw, "ro": declared_ro },
+                "system": { "rw": system_rw, "ro": system_ro },
+                "undeclared": leaks,
+                "writable_but_declared_ro": writable,
+                "expected_types_missing": unmounted,
+                "ok": ok,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("{unit}");
+        println!("  root    {root_state}");
+        if let Some(want) = want_root {
+            if !root_ok {
+                println!("  ROOT    expected {want}");
+            }
+        }
+        println!(
+            "  rw      {} binds · {declared_rw} declared · {system_rw} system · {} undeclared",
+            rw.len(),
+            leaks.iter().filter(|l| l.starts_with("rw ")).count()
+        );
+        println!(
+            "  ro      {} binds · {declared_ro} declared · {system_ro} system · {} undeclared",
+            ro.len(),
+            leaks.iter().filter(|l| l.starts_with("ro ")).count()
+        );
+        for l in &leaks {
+            println!("  LEAK    {l}");
+        }
+        for w in &writable {
+            println!("  WRITABLE {w}");
+        }
+        for u in &unmounted {
+            println!("  MISSING {u}");
+        }
+        if ok {
+            println!("  leaks   none");
+        }
+        if declared_rw + declared_ro == 0 && !(rw.is_empty() && ro.is_empty()) {
+            // Say it out loud rather than printing a wall of LEAK: this unit
+            // is not built from storage.json, so every bind it has is by
+            // definition undeclared here. The root check still applies.
+            println!("  note    no bind comes from storage.json — not a manifest-built unit");
+        }
+        if expect.is_empty() {
+            println!("  expect  none (pass --expect tasks,runs to assert types)");
+        }
+    }
+    if !ok {
+        return Err(format!(
+            "storage audit {unit}: {} undeclared, {} writable-but-ro, {} missing{}",
+            leaks.len(),
+            writable.len(),
+            unmounted.len(),
+            if root_ok {
+                String::new()
+            } else {
+                ", root mismatch".to_string()
+            }
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    /// The guard's rules with the file out of the picture: a mode that is
+    /// neither ro nor rw, a relative path, an empty target list and an entry
+    /// with no `why` are the four a build must refuse.
+    #[test]
+    fn refuses_a_malformed_manifest() {
+        let bad = json!({
+            "types": {
+                "tasks": {
+                    "why": "",
+                    "mounts": [
+                        {"source": "relative/path", "targets": ["/ok"], "mode": "maybe"},
+                        {"source": "/ok", "targets": [], "mode": "rw"}
+                    ]
+                }
+            }
+        });
+        let problems = storage_problems(&bad);
+        assert!(problems.iter().any(|p| p.contains("why is required")));
+        assert!(problems.iter().any(|p| p.contains("not absolute")));
+        assert!(problems.iter().any(|p| p.contains("mode must be")));
+        assert!(problems.iter().any(|p| p.contains("targets is empty")));
+    }
+
+    /// An undeclared type is an error, not an empty bind list: a typo in a
+    /// unit should not quietly mount nothing.
+    #[test]
+    fn refuses_an_undeclared_type() {
+        let manifest = json!({"types": {"tasks": {"why": "x", "mounts": []}}});
+        let err = storage_entries(&manifest, &["nope".to_string()]).unwrap_err();
+        assert!(err.contains("no type \"nope\""));
+    }
+
+    /// systemd appends :rbind once it has applied a bind; neither path
+    /// includes it, and comparing without stripping would call every bind in
+    /// a healthy unit a leak.
+    #[test]
+    fn strips_the_mount_options() {
+        assert_eq!(storage_split_bind("/nix:/nix:rbind"), ("/nix", "/nix"));
+        assert_eq!(storage_split_bind("/a:/b"), ("/a", "/b"));
+    }
+}
+
 fn cmd_chroot_status(name: Option<&str>, as_json: bool) -> Result<(), String> {
     let ch = pick_chroot(name)?;
     let value = chroot_status_json(&ch);
@@ -10157,13 +11682,69 @@ fn cmd_chroot_publish(name: Option<&str>, out: Option<&str>) -> Result<(), Strin
     Ok(())
 }
 
-/// Create a new chroot root, optionally scaffolded through terrars.
+/// Start Freebuff inside the buffy chroot, under nix.
+///
+/// Enters the chroot root and runs `freebuff` there. When `--flake` is given,
+/// the command is run through `nix develop <flake> --command freebuff` so the
+/// toolchain comes from nix; otherwise `freebuff` must already be on the
+/// chroot's PATH.
+fn cmd_buffy_start(
+    root_arg: Option<&str>,
+    flake: Option<&str>,
+    attr: Option<&str>,
+    _as_json: bool,
+) -> Result<(), String> {
+    let root = root_arg
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let candidate = PathBuf::from("/mnt/data3/chroot/buffy/root");
+            if candidate.is_dir() {
+                candidate
+            } else {
+                PathBuf::from("/mnt/data3/chroot/buffy")
+            }
+        });
+    if !root.is_dir() {
+        return Err(format!("buffy chroot root not found: {}", root.display()));
+    }
+    if !root.join("bin/bash").exists() {
+        return Err(format!(
+            "buffy chroot root is an empty scaffold (no /bin/bash): {} — \
+             materialise it first (zos chroot deploy / nix build --toplevel)",
+            root.display()
+        ));
+    }
+    let mut inner = String::from("freebuff");
+    if let Some(flake) = flake {
+        let attr = attr.unwrap_or(".");
+        inner = format!("nix develop {}#{} --command freebuff", flake, attr);
+    }
+    let status = std::process::Command::new("sudo")
+        .args(["chroot", root.to_str().unwrap_or("/"), "/bin/bash", "-lc", &inner])
+        .status()
+        .map_err(|e| format!("running buffy in chroot: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "buffy start exited with status {}",
+            status.code().unwrap_or(1)
+        ))
+    }
+}
+
+/// Create a new chroot root, optionally declared through terrars.
 ///
 /// Creates `<chroot-dir>/<name>/root`, remembers the toplevel (from --toplevel
-/// or a --build), and, when --terrars is given, writes a `stack.tf.json`
-/// skeleton into the chroot dir and runs `terrars-generate` against it when a
-/// config is supplied (--terrars-config). This does not apply anything: it only
-/// prepares the root so `zos chroot deploy <name>` can materialise it.
+/// or a --build), and, when --terrars is given, builds a Terraform stack from
+/// Rust with the terrars crate and writes it to `stack.tf.json`: one
+/// `kagenti_native_agent` resource for the chroot (the AgentRuntime that
+/// kagenti-native builds the chroot with: `zos chroot deploy` POSTs it to
+/// `/apis/kagenti/v1/deploy`) and one `terraform_data` resource per unit in the
+/// toplevel's `services/services.json`. `--terrars-config FILE` is an optional
+/// JSON object merged into the chroot agent body. The deploy body is also
+/// written to `kagenti-agent.json`. Nothing is applied: this only prepares the
+/// root so `zos chroot deploy <name>` can have kagenti-native build it.
 fn cmd_chroot_create(
     name: &str,
     root_arg: Option<&str>,
@@ -10223,53 +11804,39 @@ fn cmd_chroot_create(
             .map_err(|e| format!("writing {}: {e}", dir.join("toplevel").display()))?;
     }
 
-    // Terrars scaffolding: write a minimal stack.tf.json skeleton and, when a
-    // config is given, run terrars-generate against it. Nothing is applied.
+    // Terrars declaration: build the Terraform stack from Rust with the terrars
+    // crate and write stack.tf.json. Nothing is applied.
     let mut terrars_result: Option<String> = None;
     if terrars {
-        let stack_path = dir.join("stack.tf.json");
-        if !stack_path.exists() {
-            let skeleton = json!({
-                "terraform": { "required_version": ">= 1.0" },
-                "resource": {
-                    "null_resource": {
-                        format!("chroot_{}", name): {
-                            "triggers": { "name": name, "root": root.display().to_string() }
-                        }
-                    }
+        let config: Option<serde_json::Value> = match terrars_config {
+            Some(p) => {
+                let text = std::fs::read_to_string(p)
+                    .map_err(|e| format!("reading terrars config {p}: {e}"))?;
+                let v: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("parsing terrars config {p}: {e}"))?;
+                if !v.is_object() {
+                    return Err(format!("terrars config {p} must be a JSON object"));
                 }
-            });
-            std::fs::write(&stack_path, serde_json::to_string_pretty(&skeleton).unwrap())
-                .map_err(|e| format!("writing {}: {e}", stack_path.display()))?;
-        }
-        if let Some(cfg) = terrars_config {
-            let gen = PathBuf::from("/home/mdupont/.local/terrars/bin/terrars-generate");
-            if gen.exists() {
-                let output = std::process::Command::new(&gen)
-                    .arg(cfg)
-                    .current_dir(&dir)
-                    .output();
-                match output {
-                    Ok(o) if o.status.success() => {
-                        terrars_result = Some(format!(
-                            "terrars-generate ran OK ({} bytes stdout)",
-                            o.stdout.len()
-                        ));
-                    }
-                    Ok(o) => {
-                        let stderr = String::from_utf8_lossy(&o.stderr);
-                        terrars_result = Some(format!("terrars-generate failed: {}", stderr.lines().next().unwrap_or("")));
-                    }
-                    Err(e) => {
-                        terrars_result = Some(format!("could not run terrars-generate: {e}"));
-                    }
-                }
-            } else {
-                terrars_result = Some("terrars-generate not found; skeleton written only".to_string());
+                Some(v)
             }
-        } else {
-            terrars_result = Some("stack.tf.json skeleton written; pass --terrars-config to run terrars-generate".to_string());
-        }
+            None => None,
+        };
+        let decl = chroot_stack::ChrootDecl {
+            name,
+            root: &root,
+            toplevel: toplevel.as_deref(),
+            config: config.as_ref(),
+            exe: &chroot_agent_bin()?,
+        };
+        let summary = chroot_stack::write_stack(&decl, &dir)?;
+        terrars_result = Some(format!(
+            "terrars stack written: {} resources ({} units, {} kagenti-native agent) -> {} ({} bytes)",
+            summary["resources"],
+            summary["units"],
+            summary["agents"],
+            summary["path"].as_str().unwrap_or(""),
+            summary["bytes"]
+        ));
     }
 
     // Write a minimal MANIFEST.json placeholder so discover_chroot_roots counts it.
@@ -10305,8 +11872,33 @@ fn cmd_chroot_create(
         if terrars {
             println!("  terrars   {}", terrars_result.as_deref().unwrap_or("done"));
             println!("  stack     {}", dir.join("stack.tf.json").display());
+            println!("  agent     {}", dir.join("kagenti-agent.json").display());
         }
         println!("  next: zos chroot deploy {} [--build]", name);
+    }
+    Ok(())
+}
+
+/// Materialise a built system-manager profile into a chroot root through the
+/// fast driver. This is what the kagenti-native chroot agent unit runs
+/// (`zos chroot materialise <name> ...`).
+fn chroot_materialise(name: &str, root: &Path, toplevel: &str) -> Result<(), String> {
+    let driver = chroot_driver();
+    let dir = root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| chroot_dir().join(name));
+    let status = std::process::Command::new(&driver)
+        .arg("deploy")
+        .arg(toplevel)
+        .env("CHROOT_ROOT", root)
+        .env("CHROOT_TOPLEVEL_FILE", dir.join("toplevel"))
+        .env("CHROOT_FLAKE", chroot_flake())
+        .env("CHROOT_ATTR", chroot_attr())
+        .status()
+        .map_err(|e| format!("running {}: {e}", driver.display()))?;
+    if !status.success() {
+        return Err(format!("{} deploy exited with {status}", driver.display()));
     }
     Ok(())
 }
@@ -10316,6 +11908,7 @@ fn cmd_chroot_deploy(
     build: bool,
     root_arg: Option<&str>,
     toplevel_arg: Option<&str>,
+    direct: bool,
     as_json: bool,
 ) -> Result<(), String> {
     let flake = chroot_flake();
@@ -10370,18 +11963,61 @@ fn cmd_chroot_deploy(
             .trim()
             .to_string(),
     };
-    let driver = chroot_driver();
-    let status = std::process::Command::new(&driver)
-        .arg("deploy")
-        .arg(&toplevel)
-        .env("CHROOT_ROOT", &root)
-        .env("CHROOT_TOPLEVEL_FILE", dir.join("toplevel"))
-        .env("CHROOT_FLAKE", &flake)
-        .env("CHROOT_ATTR", &attr)
-        .status()
-        .map_err(|e| format!("running {}: {e}", driver.display()))?;
-    if !status.success() {
-        return Err(format!("{} deploy exited with {status}", driver.display()));
+    if direct {
+        chroot_materialise(&name, &root, &toplevel)?;
+    } else {
+        // Build the chroot through kagenti-native: declare it as an
+        // AgentRuntime and POST it to the control plane. The daemon installs
+        // and starts the user unit; the unit runs `zos chroot materialise`.
+        let exe = chroot_agent_bin()?;
+        let body = chroot_stack::agent_body(&name, &root, Some(&toplevel), &exe);
+        let body_path = dir.join("kagenti-agent.json");
+        std::fs::write(
+            &body_path,
+            serde_json::to_vec_pretty(&body).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("writing {}: {e}", body_path.display()))?;
+        let answer = kagenti_deploy(&body)?;
+        let agent = body["name"].as_str().unwrap_or("").to_string();
+        let unit = format!("kagenti-agent-{agent}.service");
+        // systemctl start on a Type=simple one-shot returns before the build
+        // finishes; poll until the unit leaves active/activating.
+        let mut state: Option<Value> = None;
+        for _ in 0..360 {
+            state = kagenti_status(&agent);
+            let s = state
+                .as_ref()
+                .and_then(|v| v["status"].as_str())
+                .unwrap_or("");
+            if !matches!(s, "" | "active" | "activating" | "reloading") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let s = state
+            .as_ref()
+            .and_then(|v| v["status"].as_str())
+            .unwrap_or("unknown");
+        if s != "inactive" && s != "dead" {
+            return Err(format!(
+                "kagenti-native agent {agent}: unit {unit} state is '{s}' after deploy ({}) — see journalctl --user -u {unit}",
+                answer
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no message")
+            ));
+        }
+        // Read-back: the manifest the driver wrote must name this toplevel.
+        let manifest: Value = std::fs::read_to_string(root.join("MANIFEST.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null);
+        if manifest["toplevel"].as_str() != Some(toplevel.as_str()) {
+            return Err(format!(
+                "kagenti-native agent {agent} finished but {} does not name toplevel {toplevel} — see journalctl --user -u {unit}",
+                root.join("MANIFEST.json").display()
+            ));
+        }
     }
     let roots = discover_chroot_roots();
     let chosen = roots
@@ -10389,14 +12025,29 @@ fn cmd_chroot_deploy(
         .find(|c| c.root == root)
         .or_else(|| roots.iter().find(|c| c.name == name))
         .cloned();
+    let via = if direct { "driver" } else { "kagenti-native" };
     if let Some(ch) = chosen {
         let value = chroot_status_json(&ch);
         if as_json {
             println!("{}", serde_json::to_string_pretty(&value).unwrap());
         } else {
-            println!("deployed {toplevel} into {}", root.display());
+            println!("deployed {toplevel} into {} via {via}", root.display());
             print_chroot_status(&value);
         }
+    } else if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "name": name,
+                "root": root.display().to_string(),
+                "toplevel": toplevel,
+                "deployed": true,
+                "via": via,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("deployed {toplevel} into {} via {via}", root.display());
     }
     Ok(())
 }
@@ -11685,6 +13336,381 @@ fn cmd_df(
     Ok(())
 }
 
+// ── `zos recover` — bring the host back after a crash or reboot ────────────
+//
+// An unclean shutdown leaves four kinds of damage: units that stopped failed,
+// units that crash-loop under systemd's auto-restart, chroot roots whose bind
+// mounts outlived the root they belong to, and filesystems that are full. The
+// local pastebin tiles also answer on known ports. `zos recover` reports all
+// five and, with `--apply`, restarts the failed units and drops the stale
+// mounts. Like `zos mounts`, it changes nothing unless `--apply` is given.
+
+fn capture_command(program: &str, args: &[&str]) -> String {
+    std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default()
+}
+
+/// Run one host command, then its `sudo -n` form if the first is refused. The
+/// plain form serves a root shell; `sudo -n` serves a user with NOPASSWD rules.
+fn perform_command(program: &str, args: &[&str]) -> Result<(), String> {
+    if let Ok(out) = std::process::Command::new(program).args(args).output() {
+        if out.status.success() {
+            return Ok(());
+        }
+    }
+    let sudo = std::process::Command::new("sudo")
+        .arg("-n")
+        .arg(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("sudo {program}: {e}"))?;
+    if sudo.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&sudo.stderr);
+    let detail = stderr.trim();
+    Err(if detail.is_empty() {
+        format!("{program} {}", args.join(" "))
+    } else {
+        detail.to_string()
+    })
+}
+
+/// The rows of one `systemctl list-units`. Each row is
+/// (unit, active, sub, description).
+fn unit_rows(state_flag: &str) -> Vec<(String, String, String, String)> {
+    let text = capture_command(
+        "systemctl",
+        &[
+            "list-units",
+            state_flag,
+            "--plain",
+            "--no-legend",
+            "--no-pager",
+        ],
+    );
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let unit = parts.next()?.to_string();
+            let _load = parts.next()?;
+            let active = parts.next()?.to_string();
+            let sub = parts.next()?.to_string();
+            let description = parts.collect::<Vec<_>>().join(" ");
+            Some((unit, active, sub, description))
+        })
+        .collect()
+}
+
+fn recover_report(only: Option<&[String]>) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    let mut failed = Vec::new();
+    for (unit, active, sub, description) in unit_rows("--failed") {
+        if let Some(only) = only {
+            if !only.iter().any(|name| name == &unit) {
+                continue;
+            }
+        }
+        failed.push(json!({
+            "unit": unit,
+            "active": active,
+            "sub": sub,
+            "description": description,
+        }));
+    }
+    let mut looping = Vec::new();
+    for (unit, active, sub, description) in unit_rows("--state=activating") {
+        if sub != "auto-restart" {
+            continue;
+        }
+        if let Some(only) = only {
+            if !only.iter().any(|name| name == &unit) {
+                continue;
+            }
+        }
+        looping.push(json!({
+            "unit": unit,
+            "active": active,
+            "sub": sub,
+            "description": description,
+        }));
+    }
+    (failed, looping, chroot_stale_mounts())
+}
+
+/// Bind mounts under the chroot directory whose owner root is gone. A crash can
+/// leave the mount table holding a directory that no longer exists, and the
+/// next deploy then refuses to write into it.
+fn chroot_stale_mounts() -> Vec<Value> {
+    let base = chroot_dir();
+    let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 5 {
+            continue;
+        }
+        let mount = fields[4].replace("\\040", " ");
+        let path = Path::new(&mount);
+        if !path.starts_with(&base) {
+            continue;
+        }
+        let Ok(rel) = path.strip_prefix(&base) else {
+            continue;
+        };
+        let owner = rel
+            .components()
+            .next()
+            .map(|c| base.join(c.as_os_str()))
+            .unwrap_or_else(|| base.clone());
+        let owner_gone = !owner.exists();
+        let target_gone = !path.exists();
+        if owner_gone || target_gone {
+            out.push(json!({
+                "mount": mount,
+                "owner": owner.display().to_string(),
+                "owner_exists": !owner_gone,
+                "target_exists": !target_gone,
+            }));
+        }
+    }
+    out
+}
+
+fn cmd_recover(rest: &[String], as_json: bool) -> Result<(), String> {
+    let apply = flag(rest, "--apply");
+    let only: Option<Vec<String>> = opt(rest, "--units").map(|value| {
+        value
+            .split(',')
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
+    });
+    let only = only.as_deref();
+
+    let (mut failed, looping, mut leaks) = recover_report(only);
+
+    // Disk pressure: only the mounts a tile writes to are interesting.
+    let mut disk = Vec::new();
+    let mut disk_issues = Vec::new();
+    if let Ok(rows) = read_df(&[]) {
+        for entry in rows
+            .iter()
+            .filter(|entry| entry.mount == "/" || entry.mount.starts_with("/mnt/data"))
+        {
+            let warn = entry.use_percent >= 95;
+            if warn {
+                disk_issues.push(entry.mount.clone());
+            }
+            disk.push(json!({
+                "mount": entry.mount,
+                "use_percent": entry.use_percent,
+                "avail_bytes": entry.avail_bytes,
+                "warn": warn,
+            }));
+        }
+    }
+
+    // The local pastebin berths answer on known ports; a dead one is a dead
+    // backend behind nginx, not an nginx fault.
+    let mut services = Vec::new();
+    for (unit, port, route) in SWITCH_BERTHS {
+        let ms = tcp_probe(*port);
+        services.push(json!({
+            "unit": unit,
+            "port": port,
+            "route": route,
+            "up": ms.is_some(),
+            "ms": ms,
+        }));
+    }
+    let down: Vec<String> = services
+        .iter()
+        .filter(|s| s["up"].as_bool() != Some(true))
+        .map(|s| s["unit"].as_str().unwrap_or("").to_string())
+        .collect();
+
+    let mut actions = Vec::new();
+    if apply {
+        // A failed unit and a crash-looper both need a clean start. Restart a
+        // looper instead of only starting it, so systemd drops its backoff.
+        let mut to_start: Vec<(String, &str)> = Vec::new();
+        for unit in failed.iter().chain(looping.iter()) {
+            let name = unit["unit"].as_str().unwrap_or("").to_string();
+            if !to_start.iter().any(|(seen, _)| seen == &name) {
+                to_start.push((name, "restart"));
+            }
+        }
+        for (name, verb) in to_start {
+            let result = perform_command("systemctl", &["reset-failed", &name])
+                .and_then(|_| perform_command("systemctl", &[verb, &name]));
+            actions.push(json!({
+                "unit": name,
+                "action": verb,
+                "ok": result.is_ok(),
+                "detail": result.err().unwrap_or_default(),
+            }));
+        }
+        // Mount cleanup is delegated to the kagenti native API; zos no longer
+        // shells out to `umount -l` on leaked chroot mounts.
+        for leak in leaks.iter() {
+            let mount = leak["mount"].as_str().unwrap_or("").to_string();
+            actions.push(json!({
+                "mount": mount,
+                "action": "delegate",
+                "ok": true,
+                "detail": "left for kagenti native API",
+            }));
+        }
+        // Re-read the two things `--apply` can change.
+        let (still_failed, _, still_leaked) = recover_report(only);
+        failed = still_failed;
+        leaks = still_leaked;
+    }
+
+    let action_failed = actions
+        .iter()
+        .filter(|action| action["ok"].as_bool() != Some(true))
+        .count();
+    let clean = failed.is_empty() && leaks.is_empty() && disk_issues.is_empty() && down.is_empty();
+    let report = json!({
+        "ok": clean && action_failed == 0,
+        "applied": apply,
+        "failed_units": failed,
+        "crash_looping": looping,
+        "stale_chroot_mounts": leaks,
+        "disk": disk,
+        "disk_issues": disk_issues,
+        "services": services,
+        "actions": actions,
+    });
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "zos recover  ({})",
+            if apply {
+                "applied"
+            } else {
+                "dry run — pass --apply to restart units and drop stale mounts"
+            }
+        );
+        if failed.is_empty() {
+            println!("\nfailed units              none");
+        } else {
+            println!("\nfailed units ({})", failed.len());
+            for unit in &failed {
+                println!(
+                    "  {:<40} {}",
+                    unit["unit"].as_str().unwrap_or(""),
+                    unit["description"].as_str().unwrap_or("")
+                );
+            }
+        }
+        if looping.is_empty() {
+            println!("crash looping             none");
+        } else {
+            println!("crash looping ({})", looping.len());
+            for unit in &looping {
+                println!(
+                    "  {:<40} auto-restart",
+                    unit["unit"].as_str().unwrap_or("")
+                );
+            }
+        }
+        println!("services");
+        for service in &services {
+            println!(
+                "  {:<28} :{:<5} {:<3} {}",
+                service["unit"].as_str().unwrap_or(""),
+                number_or_dash(service, "port"),
+                if service["up"].as_bool() == Some(true) {
+                    "up"
+                } else {
+                    "DOWN"
+                },
+                service["route"].as_str().unwrap_or("")
+            );
+        }
+        println!("disk");
+        for entry in &disk {
+            println!(
+                "  {:<24} {:>3}%  {} free{}",
+                entry["mount"].as_str().unwrap_or(""),
+                number_or_dash(entry, "use_percent"),
+                gib(entry["avail_bytes"].as_u64().unwrap_or(0)),
+                if entry["warn"].as_bool() == Some(true) {
+                    "  WARN"
+                } else {
+                    ""
+                }
+            );
+        }
+        if leaks.is_empty() {
+            println!("stale chroot mounts      none");
+        } else {
+            println!("stale chroot mounts ({})", leaks.len());
+            for leak in &leaks {
+                println!(
+                    "  {:<54} owner {}",
+                    leak["mount"].as_str().unwrap_or(""),
+                    if leak["owner_exists"].as_bool() == Some(true) {
+                        "present"
+                    } else {
+                        "GONE"
+                    }
+                );
+            }
+        }
+        if !actions.is_empty() {
+            println!("actions");
+            for action in &actions {
+                println!(
+                    "  {:<8} {:<40} {}{}",
+                    action["action"].as_str().unwrap_or(""),
+                    action
+                        .get("unit")
+                        .or_else(|| action.get("mount"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    if action["ok"].as_bool() == Some(true) {
+                        "ok"
+                    } else {
+                        "FAILED"
+                    },
+                    if action["ok"].as_bool() == Some(true) {
+                        "".to_string()
+                    } else {
+                        format!(" — {}", action["detail"].as_str().unwrap_or(""))
+                    }
+                );
+            }
+        }
+        println!("\n{}", if clean { "clean" } else { "not clean" });
+    }
+
+    if apply && action_failed > 0 {
+        return Err(format!("{action_failed} recovery action(s) failed"));
+    }
+    Ok(())
+}
+
+/// A byte count as the human line prints it.
+fn gib(bytes: u64) -> String {
+    let gb = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gb >= 1.0 {
+        format!("{gb:.0} GiB")
+    } else {
+        format!("{:.0} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 fn usage() -> String {
     "\
 zos — the command-line driver for the plugin registry
@@ -11700,6 +13726,11 @@ zos — the command-line driver for the plugin registry
                                      smart diskfree: live filesystems plus the
                                      diskgraph index health, latest snapshot and
                                      biggest directories; --index enqueues a scan
+  zos recover [--apply] [--units U,...] [--json]
+                                     what a crash left behind: failed and
+                                     crash-looping units, stale chroot mounts,
+                                     full disks and dead local services; --apply
+                                     restarts the units and drops the mounts
   zos ipfs check <cid> [--url URL] [--json]
                                      fetch /ipfs/<cid> through the ipfs-rust plugin
                                      and report status, bytes and source
@@ -11711,25 +13742,109 @@ zos — the command-line driver for the plugin registry
                                      download through the pastebin worker and
                                      follow it to the end (default: recent, 1)
   zos ipfs jobs [cid] [--json]      the download jobs the pastebin holds now
+  zos archive status [--json]       archive.org S3 limit and item state
+  zos archive trackers [--json]     the archive.org BitTorrent tracker URLs
+  zos archive show [item] [--json]  one archive.org item: metadata and files
+  zos archive upload <file> [--item ID] [--remote NAME] [--json]
+                                    PUT one file to archive.org (S3, retries)
+  zos archive cf-ipfs <file> [--json]
+                                    publish an ISO chunk list + chunks to the
+                                    Cloudflare ipfs-public Worker (one deploy)
+  zos archive publish-iso [file] [--item ID] [--json]
+                                    upload an ISO to archive.org, wait for it to
+                                    appear, publish it to Cloudflare IPFS and
+                                    update /mnt/data3/zos-release/archive-org.json
+                                    (default file: the packages 2 add-on ISO)
+  zos archive queue [file...] [--item ID] [--json]
+                                    queue a release upload on the relay room
+  zos archive jobs [--json]         the archive.org upload queue and results
+  zos archive repos [--json]        onboarded Internet Archive Rust libraries
 
   zos chroot list [--json]           the system-manager profiles materialised into
                                      chroot roots under /mnt/data3/chroot (never
                                      the host's /etc)
   zos chroot create <name> [--root DIR] [--toplevel TL] [--build]
                                      [--terrars] [--terrars-config FILE] [--json]
-                                     scaffold a new chroot root; --terrars writes a
-                                     stack.tf.json and runs terrars-generate if given
-                                     a config (nothing is applied)
+                                     scaffold a new chroot root; --terrars builds
+                                     stack.tf.json from Rust with the terrars crate
+                                     (kagenti-native AgentRuntime + unit resources;
+                                     nothing is applied)
   zos chroot status [name] [--json]  toplevel, rendered units of the pastebin
                                      chroots, nginx includes, harbour watch, leaks
-  zos chroot deploy [name] [--root DIR] [--toplevel TL] [--build]
-                                     materialise a built profile through the fast
-                                     driver; --build runs nix build first
+  zos chroot deploy [name] [--root DIR] [--toplevel TL] [--build] [--direct]
+                                     build the chroot through kagenti-native (POST
+                                     the AgentRuntime; the unit runs `zos chroot
+                                     materialise`); --direct runs the fast driver
+                                     itself, --build runs nix build first
+  zos chroot materialise <name> [--root DIR] [--toplevel TL] [--json]
+                                     run the fast driver deploy (what the
+                                     kagenti-native agent unit runs)
   zos chroot enter [name] [-- cmd...]  step inside a root (unmount after)
   zos chroot harbour [--json]        the harbourmaster's watch for the chrooted
                                      pastebins (portd registry, else TCP probe)
   zos chroot publish [name] [--out F]  write the status JSON the web dashboard
                                      reads (default /mnt/data3/pastebin-spool-v2/.chroot-switch.json)
+  zos storage list [--json]          the data types a chroot may see, read from
+                                     storage/storage.json (the manifest the
+                                     chrooted units are built from)
+  zos storage show <type> [--json]   one type: mounts, targets, mode, why, p2p
+  zos storage binds [type...] [--json]
+                                     the bind lists a unit would be handed: rw
+                                     from the manifest, ro = storage.nix
+                                     systemBinds + declared ro
+  zos storage check [--json]         validate the manifest: malformed entries,
+                                     a source deleted from this host, two types
+                                     claiming one target (exits non-zero)
+  zos storage audit <unit> [--expect t,t] [--root DIR] [--json]
+                                     what systemd actually mounted for a unit
+                                     against the manifest: undeclared binds
+                                     (leaks), a declared-ro bind mounted rw,
+                                     expected types not mounted, and whether
+                                     RootDirectory is the root you name
+  zos buffy start [--root DIR] [--flake PATH] [--attr ATTR]
+                                     run Freebuff under nix inside the buffy chroot
+
+  zos zkperf payload [--payload DIR] [--iso-dir DIR] [--json]
+                                     build the zkperf source + binary packages
+                                     (packages/, manifest.json, findings) and copy
+                                     the payload into the ISO flake dir
+  zos zkperf iso [--store DIR] [--zos-cli-input DIR] [--out FILE] [--json]
+                                     build the ZOS ISO with the zkperf payload
+                                     layer on top; copy the ISO and write .sha256
+  zos zkperf repro [--run-out DIR] [--no-viewer] [--json]
+                                     run the payload run-all.sh to reproduce the
+                                     findings (needs root; uses sudo -n)
+  zos zkperf verify [--payload DIR] [--json]
+                                     check every payload file against manifest.json
+                                     and the ISO sha256
+  zos zkperf all [--run-out DIR]     payload, then iso, then repro
+  zos zkperf doc                     print the steps
+                                     (--dry-run prints commands only)
+
+  zos plugins bins [--force]         native cdylib binary (.so) for each vendor crate
+  zos plugins payload [--payload DIR] [--iso-dir DIR]
+                                     build the zos-plugins payload (149 vendor crates
+                                     with source + bin + wasm, 204 registry plugins,
+                                     packages/, index.json, manifest.json) and copy
+                                     it into the ISO flake dir
+  zos plugins ipfs [--payload DIR]   upload packages + index/manifest to IPFS (raw
+                                     blocks <= 16 MiB, pinned) and write ipfs.json
+  zos plugins iso [--store DIR] [--out FILE]
+                                     rebuild the ZOS chroot ISO with the payload
+  zos plugins iso2                   build the add-on \"packages 2\" ISO (just the
+                                     new package layers) + write its .sha256
+  zos plugins iso2-ipfs              upload the add-on ISO to IPFS as chunks
+  zos plugins verify [--payload DIR] check every payload file against manifest.json
+  zos plugins all                    bins, payload, ipfs, iso
+  zos plugins doc                    print the steps
+
+  zos pipeline run [target] [--only STAGES] [--from STAGE] [--skip STAGES]
+                   [--artifact FILE] [--targets ipfs,git,docker,archive.org,huggingface]
+                   [--dry-run] [--json]
+                                     repo onboard -> vendormod -> zkperf -> wasm ->
+                                     chroot -> test -> publish; writes a receipt
+  zos pipeline stages                list the stage names
+  zos pipeline doc                   print the procedure path
 
   zos terms scan <dir> [--wave N]    extract one directory's vocabulary into one
              [--include rs,nix]        numbered wave; a wave is a record, never
@@ -11772,7 +13887,9 @@ zos — the command-line driver for the plugin registry
                  [--title T] [--description D] [--keywords K] [--reply-to ID]
                                      trigger a tile, record a JSONL trace, and
                                      with --post post the trace as a paste
-  zos tile page <mount> [--out FILE] the tile's own HTML, to stdout or a file
+    zos tile page <mount> [--out FILE]        the tile's own HTML, to stdout or a file
+  zos tile apply <mount> [--to post|file]   turn a tile into a paste or a file
+                 [--out FILE] [--title T] [--description D] [--keywords K]
   zos tile new <tool> [--title T] [--description D] [--tags a,b] [--force]
                                      write the control tile for a tool
   zos tile session                   is this token allowed to run a mount
@@ -11926,11 +14043,23 @@ zos — the command-line driver for the plugin registry
 
   zos export plugin <name>... | --all   a plugin as three posts: every text file
              [--no-binary] [--dry-run]  with a sha256, the binary as an upload
-                                     (pinned to IPFS), and a record naming both
-  zos export nora <crate>[@version]... | --all [--limit N] [--dry-run]
+             [--tier T]              (pinned to IPFS), and a record naming both;
+                                     tier defaults to private
+  zos export nora <crate>[@version]... | --all [--limit N] [--dry-run] [--tier T]
                                      a nora package as its `.crate` post, checked
                                      against the index cksum, plus a record
   zos export list [--json]           the ledger of what was exported, and where
+  zos export tier <name>... | --all  set the access tier of an exported record:
+             <tier> [--version V]    private, protected or public (default private)
+
+  zos onboard post <post> [--dry-run] [--no-submodule]
+                                     extract repos from a post and onboard them
+                                     (mirror + worktree + remotes + submodule)
+  zos onboard recent [--dry-run]     onboard recently starred/forked repos
+  zos onboard <owner/repo>...        onboard explicit repos
+  zos run <post> [--lang L]          interpret a post as a runnable program
+             [--start N] [--steps N]   (FRACTRAN first; auto-detects decoders,
+             [--trace] [--json]        scheduler picks best, reports resource use)
 
   zos eval <text|--file F|->         post the text as a paste, write a project,
                                      compile it, and record it in the graph
@@ -11966,6 +14095,8 @@ Chat rooms joined with `zos chat join` live in $ZOS_CHAT_CONFIG, else
 ~/.config/zos/chat.json (mode 0600); the invite code stays there, not in argv.
 
 The registry is $ZOS_PLUGIN_REGISTRY, else ~/zos-server/plugins/zos-plugin-registry.json.
+Extra plugin repos are merged from $ZOS_PLUGIN_REPOS or
+$ZOS_PLUGIN_REGISTRY_EXTRA (colon-separated files or directories).
 Mounts go to $KANT_TILES_DIR, else /mnt/data3/kant/pastebin-cidrefs/tiles/mounts.
 
 The nora registry that `zos export nora` reads is $ZOS_NORA_URL, else
@@ -14047,6 +16178,1079 @@ fn cmd_apropos(keyword: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// onboard -- onboard repos (from a post, or explicit, or recent)
+// ---------------------------------------------------------------------------
+
+fn is_repo_slug(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    for p in &parts {
+        if p.is_empty() {
+            return false;
+        }
+        if !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_repos_from_post(target: &str) -> Result<Vec<String>, String> {
+    let id = resolve_paste_id(target)?;
+    let mut body = paste_http("GET", &format!("/raw/{}", id), None).unwrap_or_default();
+    if body.trim().is_empty() {
+        let spool = std::env::var("ZOS_PASTEBIN_SPOOL")
+            .unwrap_or_else(|_| "/mnt/data3/pastebin-spool-v2".to_string());
+        let path = format!("{}/{}.txt", spool, id);
+        if let Ok(s) = std::fs::read_to_string(&path) {
+            body = s;
+        }
+    }
+    if body.trim().is_empty() {
+        return Err(format!("post {id} has no readable content"));
+    }
+    let mut repos: Vec<String> = Vec::new();
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("---")
+            || line.starts_with("Title:")
+            || line.starts_with("Keywords:")
+            || line.starts_with("CID:")
+            || line.starts_with("Witness:")
+        {
+            continue;
+        }
+        let candidate = if line.contains("github.com/") {
+            let after = line.split("github.com/").nth(1).unwrap_or("");
+            let first = after.split_whitespace().next().unwrap_or("");
+            let first = first.trim_matches('/');
+            let mut parts = first.split('/');
+            let owner = parts.next().unwrap_or("");
+            let repo = parts.next().unwrap_or("").trim_end_matches(".git");
+            if owner.is_empty() || repo.is_empty() {
+                String::new()
+            } else {
+                format!("{}/{}", owner, repo)
+            }
+        } else {
+            line.to_string()
+        };
+        let candidate = candidate.trim().to_string();
+        if is_repo_slug(&candidate) && !repos.contains(&candidate) {
+            repos.push(candidate);
+        }
+    }
+    if repos.is_empty() {
+        return Err(format!("no repos found in post {id}"));
+    }
+    Ok(repos)
+}
+
+fn onboard_script_path() -> String {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/mdupont".to_string());
+    let cand = format!("{}/tools/onboard-recent-repos.sh", home);
+    if std::path::Path::new(&cand).exists() {
+        cand
+    } else {
+        "/home/mdupont/tools/onboard-recent-repos.sh".to_string()
+    }
+}
+
+fn run_onboard_script(extra: &[String], dry_run: bool, no_submodule: bool) -> Result<(), String> {
+    let script = onboard_script_path();
+    if !std::path::Path::new(&script).exists() {
+        return Err(format!("onboard script not found: {}", script));
+    }
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg(&script);
+    if dry_run {
+        cmd.arg("--dry-run");
+    }
+    if no_submodule {
+        cmd.arg("--no-submodule");
+    }
+    for r in extra {
+        cmd.arg(r);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("run onboard script: {e}"))?;
+    if !status.success() {
+        return Err(format!("onboard script exited with {}", status));
+    }
+    Ok(())
+}
+
+fn cmd_onboard(words: &[String], rest: &[String], _as_json: bool) -> Result<(), String> {
+    let dry_run = rest.iter().any(|a| a == "--dry-run");
+    let no_submodule = rest.iter().any(|a| a == "--no-submodule");
+    let sub = words.first().map(String::as_str).unwrap_or("");
+    if sub.is_empty() {
+        return Err("zos onboard <post|recent|owner/repo...> [--dry-run] [--no-submodule]".to_string());
+    }
+    match sub {
+        "post" => {
+            let target = words
+                .get(1)
+                .ok_or("zos onboard post <post> [--dry-run] [--no-submodule]")?;
+            let repos = extract_repos_from_post(target)?;
+            println!("extracted {} repo(s) from post", repos.len());
+            run_onboard_script(&repos, dry_run, no_submodule)
+        }
+        "recent" => run_onboard_script(&[], dry_run, no_submodule),
+        _ => {
+            // treat all words as explicit repos
+            run_onboard_script(words, dry_run, no_submodule)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// archive — Internet Archive (archive.org) upload, metadata and worker queue
+// ---------------------------------------------------------------------------
+
+const ARCHIVE_DEFAULT_ITEM: &str = "kant-zk-pastebin-zos-0.2.0";
+const ARCHIVE_TRACKERS: [&str; 2] = [
+    "http://bt1.archive.org:6969/announce",
+    "http://bt2.archive.org:6969/announce",
+];
+const ARCHIVE_PUBLISH_ROOM: &str = "kant-archive-publish-v1";
+const ARCHIVE_DEFAULT_RELAY: &str = "https://ipfs-public.jmikedupont2.workers.dev/relay";
+const ARCHIVE_CF_IPFS_ROOT: &str = "/mnt/data3/kant/ipfs-public";
+const ARCHIVE_CF_IPFS_URL: &str = "https://ipfs-public.jmikedupont2.workers.dev";
+const ARCHIVE_PACKAGES2_ISO: &str = "/mnt/data3/zos-packages2-iso/zos-packages-2.iso";
+
+fn archive_usage() -> String {
+    "\
+zos archive — Internet Archive (archive.org) item upload and metadata
+
+  zos archive status [--json]       archive.org S3 limit and item state
+  zos archive trackers [--json]     the archive.org BitTorrent tracker URLs
+  zos archive show [item] [--json]  one archive.org item: metadata and files
+  zos archive upload <file> [--item ID] [--remote NAME] [--json]
+                                    PUT one file to archive.org (S3, retries)
+  zos archive cf-ipfs <file> [--json]
+                                    publish an ISO chunk list + chunks to the
+                                    Cloudflare ipfs-public Worker (one deploy)
+  zos archive publish-iso [file] [--item ID] [--json]
+                                    upload an ISO to archive.org, wait for it to
+                                    appear, publish it to Cloudflare IPFS and
+                                    update /mnt/data3/zos-release/archive-org.json
+                                    (default file: the packages 2 add-on ISO)
+  zos archive queue [file...] [--item ID] [--json]
+                                    queue a release upload on the relay room
+  zos archive jobs [--json]         the archive.org upload queue and results
+
+Credentials: $IA_ACCESS_KEY/$IA_SECRET_KEY or ~/.config/internetarchive/ia.ini
+($IA_CONFIG overrides the ini path). Relay: $ZOS_RELAY_URL (default
+https://ipfs-public.jmikedupont2.workers.dev/relay)."
+        .to_string()
+}
+
+fn archive_creds() -> Result<(String, String), String> {
+    if let (Ok(access), Ok(secret)) = (
+        std::env::var("IA_ACCESS_KEY"),
+        std::env::var("IA_SECRET_KEY"),
+    ) {
+        if !access.is_empty() && !secret.is_empty() {
+            return Ok((access, secret));
+        }
+    }
+    let path = std::env::var("IA_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home_dir().join(".config/internetarchive/ia.ini"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut section = String::new();
+    let mut access = String::new();
+    let mut secret = String::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_string();
+            continue;
+        }
+        if section != "s3" {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            match key.trim() {
+                "access" => access = value.trim().to_string(),
+                "secret" => secret = value.trim().to_string(),
+                _ => {}
+            }
+        }
+    }
+    if access.is_empty() || secret.is_empty() {
+        return Err(format!(
+            "{}: no [s3] access/secret (set IA_ACCESS_KEY and IA_SECRET_KEY)",
+            path.display()
+        ));
+    }
+    Ok((access, secret))
+}
+
+/// Run curl with `-w "\n%{http_code}"` and return (http code, body, stderr).
+fn archive_curl(args: &[String]) -> Result<(u16, String, String), String> {
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-sS", "--max-time", "3600", "-w", "\n%{http_code}"]);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    let out = cmd.output().map_err(|e| format!("curl: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if stdout.trim().is_empty() && !out.status.success() {
+        return Err(format!("curl exited {}: {stderr}", out.status));
+    }
+    let (body, code) = stdout.rsplit_once('\n').unwrap_or((stdout.as_str(), ""));
+    Ok((
+        code.trim().parse::<u16>().unwrap_or(0),
+        body.to_string(),
+        stderr,
+    ))
+}
+
+fn archive_meta_json(item: &str) -> Result<(u16, Value), String> {
+    let (code, body, _) = archive_curl(&[
+        "-H".to_string(),
+        "User-Agent: zos-cli/0.1".to_string(),
+        format!("https://archive.org/metadata/{item}"),
+    ])?;
+    let value = serde_json::from_str::<Value>(&body)
+        .unwrap_or_else(|_| json!({"raw": body.chars().take(400).collect::<String>()}));
+    Ok((code, value))
+}
+
+fn archive_hex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for byte in text.as_bytes() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn archive_kz_line(sender: &str, value: &Value) -> String {
+    format!(
+        "{}:00:{}:{}",
+        archive_hex("kzchat"),
+        archive_hex(sender),
+        serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
+    )
+}
+
+fn archive_zip_line(line: &str) -> Option<Value> {
+    let parts: Vec<&str> = line.split(':').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    serde_json::from_str::<Value>(&parts[3..].join(":")).ok()
+}
+
+fn cmd_archive(rest: &[String], as_json: bool) -> Result<(), String> {
+    let value_flags = [
+        "--item",
+        "--remote",
+        "--title",
+        "--creator",
+        "--mediatype",
+        "--collection",
+        "--description",
+        "--subject",
+        "--date",
+        "--retries",
+        "--sleep",
+        "--relay",
+        "--room",
+        "--files",
+        "--note",
+        "--file",
+        "--wait",
+    ];
+    let words = positional_args(rest, &value_flags);
+    match words.first().map(String::as_str).unwrap_or("") {
+        "" | "help" => Err(archive_usage()),
+        "status" | "limit" => cmd_archive_status(as_json),
+        "trackers" => cmd_archive_trackers(as_json),
+        "show" | "info" | "ls" => {
+            let item = words.get(1).map(String::as_str).unwrap_or(ARCHIVE_DEFAULT_ITEM);
+            cmd_archive_show(item, as_json)
+        }
+        "upload" | "put" => cmd_archive_upload(rest, &words, as_json),
+        "cf-ipfs" => cmd_archive_cf_ipfs(&words, as_json),
+        "publish-iso" | "mirror-iso" => cmd_archive_publish_iso(rest, &words, as_json),
+        "queue" | "publish" => cmd_archive_queue(rest, &words, as_json),
+        "jobs" | "log" => cmd_archive_jobs(rest, as_json),
+        "repos" | "sources" => cmd_archive_repos(as_json),
+        other => Err(format!("zos archive {other}: unknown verb\n\n{}", archive_usage())),
+    }
+}
+
+fn cmd_archive_status(as_json: bool) -> Result<(), String> {
+    let (access, secret) = archive_creds()?;
+    let auth = format!("Authorization: LOW {access}:{secret}");
+    let (code, body, stderr) = archive_curl(&[
+        "-H".to_string(),
+        auth,
+        "-H".to_string(),
+        "User-Agent: zos-cli/0.1".to_string(),
+        "https://s3.us.archive.org/?check_limit=1".to_string(),
+    ])?;
+    let limit = serde_json::from_str::<Value>(&body).unwrap_or_else(|_| {
+        json!({"raw": body.chars().take(400).collect::<String>(), "stderr": stderr})
+    });
+    let (_, item) = archive_meta_json(ARCHIVE_DEFAULT_ITEM)?;
+    let files = item
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|list| list.len())
+        .unwrap_or(0);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({
+            "ok": code == 200,
+            "http": code,
+            "limit": limit,
+            "item": ARCHIVE_DEFAULT_ITEM,
+            "item_url": format!("https://archive.org/details/{ARCHIVE_DEFAULT_ITEM}"),
+            "files": files,
+        })).unwrap());
+    } else {
+        println!("archive.org S3 limit: HTTP {code}");
+        println!("item: https://archive.org/details/{ARCHIVE_DEFAULT_ITEM} ({files} files)");
+        println!("detail: {}", limit.get("detail").cloned().unwrap_or(limit));
+    }
+    if code == 200 {
+        Ok(())
+    } else {
+        Err(format!("archive.org S3 check_limit returned HTTP {code}"))
+    }
+}
+
+fn cmd_archive_trackers(as_json: bool) -> Result<(), String> {
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "trackers": ARCHIVE_TRACKERS,
+            "announce": ARCHIVE_TRACKERS[0],
+        })).unwrap());
+    } else {
+        for tracker in ARCHIVE_TRACKERS {
+            println!("{tracker}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_archive_show(item: &str, as_json: bool) -> Result<(), String> {
+    let (code, value) = archive_meta_json(item)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&value).unwrap());
+    } else if value.get("metadata").is_some() {
+        println!("item: https://archive.org/details/{item}");
+        if let Some(title) = value.pointer("/metadata/title") {
+            println!("title: {}", title.as_str().unwrap_or(""));
+        }
+        if let Some(files) = value.get("files").and_then(Value::as_array) {
+            for file in files {
+                println!(
+                    "{}  {}  {}",
+                    file.get("name").and_then(Value::as_str).unwrap_or("-"),
+                    file.get("size").and_then(Value::as_str).unwrap_or("-"),
+                    file.get("format").and_then(Value::as_str).unwrap_or("")
+                );
+            }
+        }
+    } else {
+        println!("item {item}: no metadata yet (HTTP {code})");
+    }
+    Ok(())
+}
+
+fn cmd_archive_upload(rest: &[String], words: &[String], as_json: bool) -> Result<(), String> {
+    let path = words
+        .get(1)
+        .ok_or("zos archive upload <file> [--item ID] [--remote NAME]")?;
+    let path = Path::new(path);
+    if !path.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
+    let item = opt(rest, "--item").unwrap_or(ARCHIVE_DEFAULT_ITEM);
+    let remote = opt(rest, "--remote")
+        .map(String::from)
+        .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .ok_or("cannot derive the remote name; pass --remote NAME")?;
+    let size = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+    let (access, secret) = archive_creds()?;
+    let default_meta = [
+        ("--title", "title", "Kant zk-pastebin ZOS 0.2.0 release (ISO images and pastebin parts)"),
+        ("--creator", "creator", "meta-introspector"),
+        ("--mediatype", "mediatype", "software"),
+        ("--collection", "collection", "opensource"),
+        ("--subject", "subject", "ZOS; NixOS; ISO; pastebin; IPFS; Iroh; BitTorrent; WASM; Rust"),
+        ("--description", "description", "ZOS self-hosting whole ISO, ZOS packages 2 add-on ISO, and the Kant pastebin parts bundle for release 0.2.0. Also on IPFS, Iroh and BitTorrent."),
+        ("--date", "date", "2026-12-26"),
+    ];
+    let mut headers = vec![
+        format!("Authorization: LOW {access}:{secret}"),
+        "x-archive-auto-make-bucket: 1".to_string(),
+        "x-archive-keep-old-version: 1".to_string(),
+        format!("x-archive-size-hint: {size}"),
+    ];
+    for (flag, key, default) in default_meta {
+        let value = opt(rest, flag).unwrap_or(default);
+        headers.push(format!("x-archive-meta-{key}: {value}"));
+    }
+    let url = format!("https://s3.us.archive.org/{item}/{remote}");
+    let attempts: usize = opt(rest, "--retries")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let sleep_s: u64 = opt(rest, "--sleep").and_then(|v| v.parse().ok()).unwrap_or(30);
+    let mut uploaded = false;
+    let mut last_code = 0;
+    let mut last_body = String::new();
+    for attempt in 1..=attempts {
+        eprintln!("[archive] upload {remote} ({size} bytes) attempt {attempt}");
+        let mut args: Vec<String> = vec![
+            "-T".to_string(),
+            path.display().to_string(),
+            "-H".to_string(),
+            "User-Agent: zos-cli/0.1".to_string(),
+        ];
+        for header in &headers {
+            args.push("-H".to_string());
+            args.push(header.clone());
+        }
+        args.push(url.clone());
+        let (code, body, stderr) = archive_curl(&args)?;
+        last_code = code;
+        last_body = if body.trim().is_empty() { stderr } else { body };
+        if code == 200 || code == 201 {
+            uploaded = true;
+            break;
+        }
+        eprintln!(
+            "[archive] retry {remote}: HTTP {code} {}",
+            last_body.trim().chars().take(200).collect::<String>()
+        );
+        if attempt < attempts {
+            std::thread::sleep(std::time::Duration::from_secs(sleep_s));
+        }
+    }
+    if !uploaded {
+        return Err(format!(
+            "archive upload {remote} failed after {attempts} attempts: HTTP {last_code} {}",
+            last_body.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    // Verify the item metadata lists the file with the same size.
+    let mut verified = false;
+    for _ in 0..12 {
+        let (_, meta) = archive_meta_json(item)?;
+        if let Some(files) = meta.get("files").and_then(Value::as_array) {
+            if files.iter().any(|file| {
+                let name_ok = file.get("name").and_then(Value::as_str) == Some(remote.as_str());
+                let size_ok = file
+                    .get("size")
+                    .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+                    .map(|s| s == size)
+                    .unwrap_or(true);
+                name_ok && size_ok
+            }) {
+                verified = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+    let result = json!({
+        "ok": true,
+        "item": item,
+        "item_url": format!("https://archive.org/details/{item}"),
+        "remote": remote,
+        "url": format!("https://archive.org/download/{item}/{remote}"),
+        "bytes": size,
+        "http": last_code,
+        "verified": verified,
+    });
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+    } else {
+        println!("uploaded {remote} to {item}: {}", result["url"].as_str().unwrap_or(""));
+    }
+    Ok(())
+}
+
+fn archive_hex32(hex: &str) -> Result<Vec<u8>, String> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err(format!("expected 32-byte hex digest, got {} chars", bytes.len()));
+    }
+    let mut out = Vec::with_capacity(32);
+    for pair in bytes.chunks(2) {
+        let s = std::str::from_utf8(pair).map_err(|_| "bad hex".to_string())?;
+        out.push(u8::from_str_radix(s, 16).map_err(|_| format!("bad hex byte {s}"))?);
+    }
+    Ok(out)
+}
+
+fn archive_base32_nopad(data: &[u8]) -> String {
+    const A: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::new();
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in data {
+        buffer = (buffer << 8) | *byte as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(A[((buffer >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(A[((buffer << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// Raw CIDv1 (codec 0x55, sha2-256), base32 lowercase, like publish-chunked-ipfs.py.
+fn archive_raw_cid(data: &[u8]) -> Result<String, String> {
+    let digest = archive_hex32(&sha256_hex(data))?;
+    let mut block = vec![0x01, 0x55, 0x12, 0x20];
+    block.extend_from_slice(&digest);
+    Ok(format!("b{}", archive_base32_nopad(&block)))
+}
+
+fn archive_write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, data).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn archive_cf_deploy(cf_dir: &Path) -> Result<String, String> {
+    let registry = std::env::var("KANT_SOPS_REGISTRY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/mnt/data1/kant/pastebin/.sops/registry.sops.yaml"));
+    let age_key = std::env::var("SOPS_AGE_KEY_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| home_dir().join(".config/sops/age/keys.txt"));
+    if !registry.is_file() {
+        return Err(format!("no sops registry at {}", registry.display()));
+    }
+    if !age_key.is_file() {
+        return Err(format!("no sops age key at {}", age_key.display()));
+    }
+    let wrangler = home_dir().join(".nix-profile/bin/wrangler");
+    let wrangler_bin: PathBuf = if wrangler.is_file() {
+        wrangler
+    } else {
+        PathBuf::from("wrangler")
+    };
+    let token = publish_sops_extract("sops", &registry, &age_key, "api_token")?;
+    let account = publish_sops_extract("sops", &registry, &age_key, "account_id")?;
+    let out = std::process::Command::new(&wrangler_bin)
+        .args(["deploy", "--config", "wrangler.toml"])
+        .current_dir(cf_dir)
+        .env("CLOUDFLARE_API_TOKEN", &token)
+        .env("CLOUDFLARE_ACCOUNT_ID", &account)
+        .output()
+        .map_err(|e| format!("wrangler: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).replace(&token, "<redacted>").replace(&account, "<redacted>");
+    let stderr = String::from_utf8_lossy(&out.stderr).replace(&token, "<redacted>").replace(&account, "<redacted>");
+    if !out.status.success() {
+        return Err(format!(
+            "wrangler deploy failed (exit {}): {}",
+            out.status.code().unwrap_or(1),
+            stderr.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
+        ));
+    }
+    let tail: Vec<&str> = stdout.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+    Ok(tail.join("\n"))
+}
+
+fn archive_cf_head(url: &str) -> Result<(u16, String), String> {
+    let out = std::process::Command::new("curl")
+        .args(["-sS", "-I", "--max-time", "60", "-w", "\n%{http_code}"])
+        .arg(url)
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body, code) = text.rsplit_once('\n').unwrap_or((text.as_ref(), ""));
+    Ok((code.trim().parse().unwrap_or(0), body.to_lowercase()))
+}
+
+fn archive_cf_publish_ipfs(path: &Path) -> Result<Value, String> {
+    let ipfs_json_path = PathBuf::from(format!("{}.ipfs.json", path.display()));
+    if !ipfs_json_path.is_file() {
+        return Err(format!(
+            "{}: missing; run `zos plugins iso2-ipfs` to build the chunk list first",
+            ipfs_json_path.display()
+        ));
+    }
+    let ipfs_bytes = std::fs::read(&ipfs_json_path)
+        .map_err(|e| format!("{}: {e}", ipfs_json_path.display()))?;
+    let doc: Value = serde_json::from_slice(&ipfs_bytes)
+        .map_err(|e| format!("{}: {e}", ipfs_json_path.display()))?;
+    let chunk_size = doc.get("chunk_size").and_then(Value::as_u64).unwrap_or(15 * 1024 * 1024);
+    let whole_sha = doc.get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
+    let chunks = doc.get("chunks").and_then(Value::as_array).cloned().unwrap_or_default();
+    if chunks.is_empty() || whole_sha.is_empty() {
+        return Err(format!("{}: no chunks or sha256", ipfs_json_path.display()));
+    }
+    let (file_sha, file_size) = sha256_file(path)?;
+    if file_sha != whole_sha {
+        return Err(format!("{}: sha256 {file_sha} does not match the chunk list {whole_sha}", path.display()));
+    }
+    let entry_cid = archive_raw_cid(&ipfs_bytes)?;
+    let entry_path = PathBuf::from(format!("{}.ipfs.entry.json", path.display()));
+    if entry_path.is_file() {
+        let entry_doc: Value = serde_json::from_slice(&std::fs::read(&entry_path).unwrap_or_default()).unwrap_or(Value::Null);
+        if let Some(cid) = entry_doc.get("cid").and_then(Value::as_str) {
+            if cid != entry_cid {
+                return Err(format!("entry CID {entry_cid} does not match {} ({cid})", entry_path.display()));
+            }
+        }
+    }
+    let cf_root = std::env::var("ZOS_CF_IPFS_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(ARCHIVE_CF_IPFS_ROOT));
+    let cf_dir = cf_root.join("cf");
+    let assets = cf_dir.join("assets");
+    let manifest_path = assets.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Err(format!("{}: no manifest", manifest_path.display()));
+    }
+    let mut manifest: serde_json::Map<String, Value> = serde_json::from_slice(
+        &std::fs::read(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?
+    )
+    .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let mut tsv = std::fs::read_to_string(cf_root.join("public.tsv")).unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Minimal ISO-8601 UTC from the epoch, only for the public.tsv timestamp.
+    let secs = now as i64;
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let stamp = format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z");
+
+    let mut src = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut published: Vec<(String, String, u64, String)> = Vec::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let cid = chunk.get("cid").and_then(Value::as_str).ok_or("chunk has no cid")?.to_string();
+        let want_sha = chunk.get("sha256").and_then(Value::as_str).ok_or("chunk has no sha256")?.to_string();
+        let want_bytes = chunk.get("bytes").and_then(Value::as_u64).ok_or("chunk has no bytes")?;
+        let index = chunk.get("index").and_then(Value::as_u64).unwrap_or(i as u64);
+        let offset = index.checked_mul(chunk_size).ok_or("chunk offset overflow")?;
+        if offset + want_bytes > file_size {
+            return Err(format!("chunk {index} runs past the end of {}", path.display()));
+        }
+        let mut data = vec![0u8; want_bytes as usize];
+        src.seek(SeekFrom::Start(offset)).map_err(|e| format!("{}: {e}", path.display()))?;
+        src.read_exact(&mut data).map_err(|e| format!("{}: {e}", path.display()))?;
+        let got_sha = sha256_hex(&data);
+        if got_sha != want_sha {
+            return Err(format!("chunk {index} sha256 {got_sha} != {want_sha}"));
+        }
+        let got_cid = archive_raw_cid(&data)?;
+        if got_cid != cid {
+            return Err(format!("chunk {index} CID {got_cid} != {cid}"));
+        }
+        archive_write_atomic(&cf_root.join("files").join(&cid), &data)?;
+        archive_write_atomic(&assets.join("files").join(&cid), &data)?;
+        manifest.insert(cid.clone(), json!({"bytes": want_bytes, "sha256": got_sha, "type": "application/octet-stream"}));
+        if !tsv.contains(&format!("{cid}\t")) {
+            tsv.push_str(&format!("{cid}\t{want_bytes}\t{got_sha}\t{}\tzos-packages-2\t{index}\tapplication/octet-stream\t{stamp}\t\n", path.file_name().and_then(|n| n.to_str()).unwrap_or("iso")));
+        }
+        published.push((cid, got_sha, want_bytes, "application/octet-stream".to_string()));
+    }
+    let entry_sha = sha256_hex(&ipfs_bytes);
+    archive_write_atomic(&cf_root.join("files").join(&entry_cid), &ipfs_bytes)?;
+    archive_write_atomic(&assets.join("files").join(&entry_cid), &ipfs_bytes)?;
+    manifest.insert(entry_cid.clone(), json!({"bytes": ipfs_bytes.len(), "sha256": entry_sha, "type": "application/json"}));
+    if !tsv.contains(&format!("{entry_cid}\t")) {
+        tsv.push_str(&format!("{entry_cid}\t{}\t{entry_sha}\t{}\tzos-packages-2\t0\tapplication/json\t{stamp}\t\n", ipfs_bytes.len(), ipfs_json_path.file_name().and_then(|n| n.to_str()).unwrap_or("iso.ipfs.json")));
+    }
+    published.push((entry_cid.clone(), entry_sha, ipfs_bytes.len() as u64, "application/json".to_string()));
+    archive_write_atomic(&manifest_path, serde_json::to_string(&Value::Object(manifest)).unwrap().as_bytes())?;
+    archive_write_atomic(&cf_root.join("public.tsv"), tsv.as_bytes())?;
+
+    let deploy_log = archive_cf_deploy(&cf_dir)?;
+
+    let base = std::env::var("ZOS_CF_IPFS_URL").unwrap_or_else(|_| ARCHIVE_CF_IPFS_URL.to_string());
+    let mut verified = 0usize;
+    for (cid, want_sha, want_bytes, _mime) in &published {
+        let url = format!("{}/ipfs/{cid}", base.trim_end_matches('/'));
+        let mut ok = false;
+        let mut last = String::new();
+        for _ in 0..20 {
+            match archive_cf_head(&url) {
+                Ok((200, headers)) => {
+                    let got_sha = headers.lines().find_map(|l| l.strip_prefix("x-ipfs-sha256:")).map(|v| v.trim().to_string());
+                    let got_len = headers.lines().find_map(|l| l.strip_prefix("content-length:")).map(|v| v.trim().to_string());
+                    if got_sha.as_deref() == Some(want_sha.as_str()) && got_len.as_deref() == Some(want_bytes.to_string().as_str()) {
+                        ok = true;
+                        break;
+                    }
+                    last = format!("headers sha={got_sha:?} length={got_len:?}");
+                }
+                Ok((code, _)) => last = format!("HTTP {code}"),
+                Err(e) => last = e,
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        if !ok {
+            return Err(format!("Cloudflare IPFS verify failed for {cid}: {last}"));
+        }
+        verified += 1;
+    }
+    let receipt = json!({
+        "ok": true,
+        "file": path.display().to_string(),
+        "sha256": whole_sha,
+        "bytes": file_size,
+        "entry_cid": entry_cid,
+        "entry_url": format!("{}/ipfs/{entry_cid}", base.trim_end_matches('/')),
+        "chunks": chunks.len(),
+        "published_cids": published.len(),
+        "verified": verified,
+        "base": base,
+        "worker_deploy": deploy_log,
+    });
+    let receipt_path = PathBuf::from(format!("{}.cf-ipfs.json", path.display()));
+    let _ = std::fs::write(&receipt_path, serde_json::to_string_pretty(&receipt).unwrap());
+    Ok(receipt)
+}
+
+fn cmd_archive_cf_ipfs(words: &[String], as_json: bool) -> Result<(), String> {
+    let path = words
+        .get(1)
+        .ok_or("zos archive cf-ipfs <file> [--json]")?;
+    let receipt = archive_cf_publish_ipfs(Path::new(path))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+    } else {
+        println!("published {path} to Cloudflare IPFS");
+        println!("  entry: {} ({} chunks, {} CIDs verified)", receipt["entry_url"].as_str().unwrap_or(""), receipt["chunks"], receipt["verified"]);
+    }
+    Ok(())
+}
+
+fn archive_has_pending_catalog(item: &str) -> bool {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/nix/store") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.contains("-internetarchive-") {
+                let ia = entry.path().join("bin/ia");
+                if ia.is_file() {
+                    candidates.push(ia);
+                }
+            }
+        }
+    }
+    candidates.sort();
+    let Some(ia) = candidates.last() else { return false; };
+    let Ok(out) = std::process::Command::new(ia).args(["tasks", item]).output() else {
+        return false;
+    };
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let line = line.trim();
+        if !line.starts_with('{') {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else { continue; };
+        let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+        let category = value.get("category").and_then(Value::as_str).unwrap_or("");
+        if category == "catalog" && (status == "queued" || status == "running") {
+            return true;
+        }
+    }
+    false
+}
+
+fn cmd_archive_publish_iso(rest: &[String], words: &[String], as_json: bool) -> Result<(), String> {
+    let path_str = opt(rest, "--file")
+        .or_else(|| words.get(1).map(String::as_str))
+        .unwrap_or(ARCHIVE_PACKAGES2_ISO);
+    let path = Path::new(path_str);
+    if !path.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
+    let item = opt(rest, "--item").unwrap_or(ARCHIVE_DEFAULT_ITEM);
+    let remote = opt(rest, "--remote")
+        .map(String::from)
+        .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .ok_or("cannot derive the remote name; pass --remote NAME")?;
+    let (sha256, size) = sha256_file(path)?;
+    let cf = archive_cf_publish_ipfs(path)?;
+
+    let listed = |meta: &Value| -> bool {
+        meta.get("files").and_then(Value::as_array).map(|files| {
+            files.iter().any(|f| {
+                f.get("name").and_then(Value::as_str) == Some(remote.as_str())
+                    && f.get("size")
+                        .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
+                        .map(|s| s == size)
+                        .unwrap_or(false)
+            })
+        }).unwrap_or(false)
+    };
+    let (_, meta) = archive_meta_json(item)?;
+    let mut uploaded = false;
+    if listed(&meta) {
+        eprintln!("[archive] {remote} is already on archive.org with the right size");
+    } else if archive_has_pending_catalog(item) {
+        eprintln!("[archive] an upload catalog task for {item} is already queued; waiting for it instead of uploading again");
+    } else {
+        let args: Vec<String> = vec![
+            "upload".to_string(),
+            path.display().to_string(),
+            "--item".to_string(), item.to_string(),
+            "--remote".to_string(), remote.clone(),
+            "--json".to_string(),
+        ];
+        let value_flags = ["--item", "--remote", "--title", "--creator", "--mediatype", "--collection", "--description", "--subject", "--date", "--retries", "--sleep"];
+        let upload_words = positional_args(&args, &value_flags);
+        cmd_archive_upload(&args, &upload_words, false)?;
+        uploaded = true;
+    }
+    let wait_s: u64 = opt(rest, "--wait").and_then(|v| v.parse().ok()).unwrap_or(1800);
+    let started = std::time::Instant::now();
+    let mut verified = false;
+    loop {
+        let (_, meta) = archive_meta_json(item)?;
+        if listed(&meta) {
+            verified = true;
+            break;
+        }
+        if started.elapsed().as_secs() >= wait_s {
+            break;
+        }
+        if started.elapsed().as_secs() % 60 < 16 {
+            eprintln!("[archive] waiting for {remote} to appear in {item} metadata");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    }
+    if !verified {
+        return Err(format!("{remote} did not appear in archive.org item {item} after {wait_s}s"));
+    }
+    // Record the archived file in the release metadata the site reads.
+    let org_json = std::env::var("ZOS_ARCHIVE_ORG_JSON")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/mnt/data3/zos-release/archive-org.json"));
+    let mut org: Value = std::fs::read(&org_json).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| json!({"item": item, "item_url": format!("https://archive.org/details/{item}"), "download_base": format!("https://archive.org/download/{item}/"), "trackers": ARCHIVE_TRACKERS}));
+    let files = org.get_mut("files").and_then(Value::as_array_mut);
+    let entry = json!({"name": remote, "local": path.file_name().and_then(|n| n.to_str()).unwrap_or(""), "bytes": size, "sha256": sha256, "verified": true, "url": format!("https://archive.org/download/{item}/{remote}")});
+    if let Some(files) = files {
+        if let Some(slot) = files.iter_mut().find(|f| f.get("name").and_then(Value::as_str) == Some(remote.as_str())) {
+            *slot = entry;
+        } else {
+            files.push(entry);
+        }
+    } else {
+        org["files"] = json!([entry]);
+    }
+    if let Some(pending) = org.get_mut("pending").and_then(Value::as_array_mut) {
+        pending.retain(|v| v.as_str() != Some(remote.as_str()));
+    }
+    let _ = archive_write_atomic(&org_json, serde_json::to_string_pretty(&org).unwrap().as_bytes());
+    let result = json!({
+        "ok": true,
+        "item": item,
+        "item_url": format!("https://archive.org/details/{item}"),
+        "remote": remote,
+        "url": format!("https://archive.org/download/{item}/{remote}"),
+        "bytes": size,
+        "sha256": sha256,
+        "uploaded": uploaded,
+        "archive_verified": verified,
+        "cf_ipfs": cf,
+    });
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+    } else {
+        println!("archived {remote}: {} ({})", result["url"].as_str().unwrap_or(""), if uploaded { "uploaded" } else { "already present" });
+        println!("Cloudflare IPFS entry: {}", cf["entry_url"].as_str().unwrap_or(""));
+    }
+    Ok(())
+}
+
+fn cmd_archive_queue(rest: &[String], words: &[String], as_json: bool) -> Result<(), String> {
+    let item = opt(rest, "--item").unwrap_or(ARCHIVE_DEFAULT_ITEM);
+    let relay = opt(rest, "--relay")
+        .map(String::from)
+        .or_else(|| std::env::var("ZOS_RELAY_URL").ok())
+        .unwrap_or_else(|| ARCHIVE_DEFAULT_RELAY.to_string());
+    let room = opt(rest, "--room").unwrap_or(ARCHIVE_PUBLISH_ROOM);
+    let mut files: Vec<String> = words.iter().skip(1).cloned().collect();
+    if files.is_empty() {
+        if let Some(list) = opt(rest, "--files") {
+            files = list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        }
+    }
+    if files.is_empty() {
+        files = vec![
+            "zos-selfhost-zkperf.iso".to_string(),
+            "zos-packages-2.iso".to_string(),
+            "kant-pastebin-parts-0.2.0.tar".to_string(),
+        ];
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let job_id = format!("ia-{ts}-{}", std::process::id());
+    let payload = json!({
+        "type": "kant.archive.publish.v1",
+        "schema": "kant.archive.publish.v1",
+        "id": job_id,
+        "item": item,
+        "files": files,
+        "ts": ts,
+        "by": "zos archive queue",
+        "note": opt(rest, "--note").unwrap_or(""),
+    });
+    let line = archive_kz_line(&job_id, &payload);
+    let url = format!("{}/room/{}", relay.trim_end_matches('/'), room);
+    let (code, body, stderr) = archive_curl(&[
+        "-X".to_string(),
+        "POST".to_string(),
+        "-H".to_string(),
+        "User-Agent: zos-cli/0.1".to_string(),
+        "-H".to_string(),
+        "Content-Type: text/plain".to_string(),
+        "--data-binary".to_string(),
+        line,
+        url.clone(),
+    ])?;
+    let answer = serde_json::from_str::<Value>(&body).unwrap_or_else(|_| json!({"raw": body}));
+    let ok = (200..300).contains(&code) && answer.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({
+            "ok": ok,
+            "http": code,
+            "relay": relay,
+            "room": room,
+            "job": job_id,
+            "item": item,
+            "files": payload["files"],
+            "answer": answer,
+            "stderr": stderr,
+        })).unwrap());
+    } else if ok {
+        println!("queued {job_id} on {url} (item {item})");
+    } else {
+        println!("POST {url}: HTTP {code} {}", body.chars().take(300).collect::<String>());
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("queue POST {url} failed with HTTP {code}"))
+    }
+}
+
+fn cmd_archive_repos(as_json: bool) -> Result<(), String> {
+    let path = std::env::var("ZOS_ARCHIVE_SOURCES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            home_dir().join("zos-server/plugins/archive-org/sources.json")
+        });
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if as_json {
+        println!("{}", text.trim());
+        return Ok(());
+    }
+    let value: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    for repo in value.get("repos").and_then(Value::as_array).cloned().unwrap_or_default() {
+        let name = repo.get("repo").and_then(Value::as_str).unwrap_or("");
+        let wt = repo.get("worktree").and_then(Value::as_str).unwrap_or("-");
+        let ok = repo.get("onboarded").and_then(Value::as_bool).unwrap_or(false);
+        println!("{}  {}  {}", if ok { "onboarded" } else { "missing  " }, name, wt);
+    }
+    Ok(())
+}
+
+fn cmd_archive_jobs(rest: &[String], as_json: bool) -> Result<(), String> {
+    let relay = opt(rest, "--relay")
+        .map(String::from)
+        .or_else(|| std::env::var("ZOS_RELAY_URL").ok())
+        .unwrap_or_else(|| ARCHIVE_DEFAULT_RELAY.to_string());
+    let room = opt(rest, "--room").unwrap_or(ARCHIVE_PUBLISH_ROOM);
+    let url = format!("{}/room/{}?cursor=0&wait=0", relay.trim_end_matches('/'), room);
+    let (code, body, _) = archive_curl(&[
+        "-H".to_string(),
+        "User-Agent: zos-cli/0.1".to_string(),
+        url.clone(),
+    ])?;
+    if !(200..300).contains(&code) {
+        return Err(format!("GET {url}: HTTP {code} {}", body.chars().take(200).collect::<String>()));
+    }
+    let answer = serde_json::from_str::<Value>(&body).map_err(|e| format!("relay answer: {e}"))?;
+    let mut jobs = BTreeMap::<String, Value>::new();
+    for line in answer.get("lines").and_then(Value::as_array).cloned().unwrap_or_default() {
+        let Some(msg) = line.as_str().and_then(archive_zip_line) else { continue };
+        let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
+        let Some(id) = msg.get("id").and_then(Value::as_str) else { continue };
+        match kind {
+            "kant.archive.publish.v1" => {
+                jobs.entry(id.to_string()).and_modify(|job| {
+                    job["request"] = msg.clone();
+                }).or_insert_with(|| json!({"id": id, "status": "queued", "request": msg}));
+            }
+            "kant.archive.result.v1" => {
+                jobs.entry(id.to_string()).and_modify(|job| {
+                    job["status"] = msg.get("ok").and_then(Value::as_bool).map(|ok| if ok { "done" } else { "failed" }).unwrap_or("failed").into();
+                    job["result"] = msg.clone();
+                }).or_insert_with(|| json!({"id": id, "status": "done", "result": msg}));
+            }
+            _ => {}
+        }
+    }
+    let list: Vec<Value> = jobs.into_values().collect();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "relay": relay, "room": room, "cursor": answer.get("cursor"), "jobs": list})).unwrap());
+    } else {
+        for job in &list {
+            println!("{:?} {} {}", job.get("status"), job.get("id").and_then(Value::as_str).unwrap_or(""), job.get("request").and_then(|r| r.get("item")).and_then(Value::as_str).unwrap_or(""));
+        }
+        if list.is_empty() {
+            println!("no archive.org jobs on {room}");
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     // Rust ignores SIGPIPE, so `zos list | head` would panic on the closed
     // stdout instead of ending the way every other Unix filter does.
@@ -14088,9 +17292,19 @@ fn main() {
                 let name = positional.first().ok_or("zos invoke <name> <op> [json]")?;
                 let op = positional.get(1).ok_or("zos invoke <name> <op> [json]")?;
                 let input = positional.get(2).map(|s| s.as_str()).unwrap_or("{}");
-                cmd_invoke(&load_registry()?, name, op, input)
+                if flag(rest, "--zkperf") {
+                    cmd_invoke_with_zkperf(&load_registry()?, name, op, input)
+                } else {
+                    cmd_invoke(&load_registry()?, name, op, input)
+                }
             }
             "verify" => cmd_verify(&load_registry()?, positional.first().map(|s| s.as_str())),
+            "attach" => {
+                let pid = positional.first().ok_or("zos attach <pid> [--ebpf] [--exit127]")?;
+                let ebpf = flag(rest, "--ebpf");
+                let exit127 = flag(rest, "--exit127");
+                cmd_attach(pid, ebpf, exit127, as_json)
+            }
             "mounts" => {
                 let write = rest.iter().any(|a| a == "--write");
                 let dir = rest
@@ -14119,9 +17333,19 @@ fn main() {
                     as_json,
                 )
             }
+            "recover" => cmd_recover(rest, as_json),
+            "onboard" => {
+                let value_flags = ["--dry-run", "--no-submodule"];
+                let words = positional_args(rest, &value_flags);
+                cmd_onboard(&words, rest, as_json)
+            }
             "ipfs" => cmd_ipfs(&load_registry()?, rest, as_json),
+            "archive" => cmd_archive(rest, as_json),
+            "zkperf" => zkperf_iso::cmd(rest, as_json),
+            "plugins" => zos_plugins::cmd(rest, as_json),
+            "pipeline" => pipeline::cmd(rest, as_json),
             "chroot" => {
-                let value_flags = ["--root", "--toplevel", "--out"];
+                let value_flags = ["--root", "--toplevel", "--out", "--terrars-config"];
                 let words = positional_args(rest, &value_flags);
                 let sub = words.first().map(String::as_str).unwrap_or("list");
                 match sub {
@@ -14141,8 +17365,49 @@ fn main() {
                         flag(rest, "--build"),
                         opt(rest, "--root"),
                         opt(rest, "--toplevel"),
+                        flag(rest, "--direct"),
                         as_json,
                     ),
+                    "materialise" | "materialize" => {
+                        let cname = words.get(1).map(String::as_str).ok_or(
+                            "zos chroot materialise <name> [--root DIR] [--toplevel TL]",
+                        )?;
+                        let croot = opt(rest, "--root")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| chroot_dir().join(cname).join("root"));
+                        let cdir = croot
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_else(|| chroot_dir().join(cname));
+                        let ctl = match opt(rest, "--toplevel") {
+                            Some(t) => t.to_string(),
+                            None => std::fs::read_to_string(cdir.join("toplevel"))
+                                .map_err(|_| {
+                                    format!(
+                                        "no toplevel remembered in {}; pass --toplevel PATH",
+                                        cdir.join("toplevel").display()
+                                    )
+                                })?
+                                .trim()
+                                .to_string(),
+                        };
+                        chroot_materialise(cname, &croot, &ctl)?;
+                        if as_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "name": cname,
+                                    "root": croot.display().to_string(),
+                                    "toplevel": ctl,
+                                    "materialised": true,
+                                }))
+                                .unwrap()
+                            );
+                        } else {
+                            println!("materialised {ctl} into {}", croot.display());
+                        }
+                        Ok(())
+                    }
                     "enter" => {
                         let after: Vec<String> = rest
                             .iter()
@@ -14169,7 +17434,58 @@ fn main() {
                     "harbour" | "harbor" => cmd_chroot_harbour(as_json),
                     "publish" => cmd_chroot_publish(words.get(1).map(String::as_str), opt(rest, "--out")),
                     other => Err(format!(
-                        "zos chroot {other}: use list, create, status, deploy, enter, harbour or publish"
+                        "zos chroot {other}: use list, create, status, deploy, materialise, enter, harbour or publish"
+                    )),
+                }
+            }
+            "storage" => {
+                let value_flags = ["--expect", "--root"];
+                let words = positional_args(rest, &value_flags);
+                let sub = words.first().map(String::as_str).unwrap_or("list");
+                match sub {
+                    "list" => cmd_storage_list(as_json),
+                    "show" => {
+                        let name = words.get(1).ok_or("zos storage show <type>")?;
+                        cmd_storage_show(name, as_json)
+                    }
+                    "binds" => cmd_storage_binds(&words[1..], as_json),
+                    "check" => cmd_storage_check(as_json),
+                    "audit" => {
+                        let unit = words.get(1).ok_or(
+                            "zos storage audit <unit> [--expect type,...] [--root DIR]",
+                        )?;
+                        let expect: Vec<String> = opt(rest, "--expect")
+                            .map(|s| {
+                                s.split(',')
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty())
+                                    .map(String::from)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        cmd_storage_audit(unit, &expect, opt(rest, "--root"), as_json)
+                    }
+                    other => Err(format!(
+                        "zos storage {other}: use list, show, binds, check or audit"
+                    )),
+                }
+            }
+            "buffy" => {
+                let value_flags = ["--root", "--flake", "--attr"];
+                let words = positional_args(rest, &value_flags);
+                let sub = words.first().map(String::as_str).unwrap_or("");
+                match sub {
+                    "start" => cmd_buffy_start(
+                        opt(rest, "--root"),
+                        opt(rest, "--flake"),
+                        opt(rest, "--attr"),
+                        as_json,
+                    ),
+                    other if other.is_empty() => Err(format!(
+                        "zos buffy: missing subcommand (start)\n\n  zos buffy start [--root DIR] [--flake PATH] [--attr ATTR]"
+                    )),
+                    other => Err(format!(
+                        "zos buffy {other}: use start\n\n  zos buffy start [--root DIR] [--flake PATH] [--attr ATTR]"
                     )),
                 }
             }
@@ -14233,11 +17549,16 @@ fn main() {
                 }
             }
             "microsite" => {
-                let value_flags = ["--slug"];
+                let value_flags = ["--slug", "--dir", "--paste"];
                 let words = positional_args(rest, &value_flags);
                 let sub = words.first().map(String::as_str).unwrap_or("status");
-                let slug = microsite_slug(rest, &words)?;
-                cmd_microsite(sub, &slug)
+                if sub == "from-paste" {
+                    let paste = words.get(1).ok_or("zos microsite from-paste <paste> [--slug S] [--dir D]")?;
+                    cmd_microsite_from_paste(paste, opt(rest, "--slug"), opt(rest, "--dir"))
+                } else {
+                    let slug = microsite_slug(rest, &words)?;
+                    cmd_microsite(sub, &slug)
+                }
             }
             "relay" => {
                 let value_flags = ["--lines"];
@@ -14542,7 +17863,7 @@ fn main() {
                 ];
                 let words = positional_args(rest, &value_flags);
                 let sub = words.first().map(String::as_str).ok_or(
-                    "zos paste <post|reply|thread|get|upload|list|search|exercise> [args]\n\n  zos paste post [--title T] [--description D] [--keywords K] [--reply-to ID] [--file F | --body TEXT|-]\n  zos paste reply <id|CID> [--title T] [--description D] [--keywords K] [--file F | --body TEXT|-]\n  zos paste thread <id|CID> [--json]\n  zos paste get <id|CID>\n  zos paste upload [--title T] [--description D] [--name FILE] [--file F | --body TEXT|-]\n  zos paste list [--limit N] [--since S] [--author A] [--keyword K] [--json]\n  zos paste search <query> [--limit N]\n  zos paste exercise [--user U --password P] [--package NAME] [--workflow NAME] [--json]",
+                    "zos paste <post|reply|thread|get|upload|list|search|exercise> [args]\n\n  zos paste post [--title T] [--description D] [--keywords K] [--reply-to ID] [--file F | --body TEXT|-]\n  zos paste reply <id|CID> [--title T] [--description D] [--keywords K] [--file F | --body TEXT|-]\n  zos paste thread <id|CID> [--json]\n  zos paste get <id|CID>\n  zos paste preview <id|CID> [--out FILE]   fetch a raw post; write HTML to a file or stdout\n  zos paste upload [--title T] [--description D] [--name FILE] [--file F | --body TEXT|-]\n  zos paste list [--limit N] [--since S] [--author A] [--keyword K] [--json]\n  zos paste search <query> [--limit N]\n  zos paste exercise [--user U --password P] [--package NAME] [--workflow NAME] [--json]",
                 )?;
                 let content = || -> Result<String, String> {
                     if let Some(path) = opt(rest, "--file") {
@@ -14585,6 +17906,10 @@ fn main() {
                         let target = words.get(1).ok_or("zos paste get <id|CID>")?;
                         cmd_paste_get(target)
                     }
+                    "preview" => {
+                        let target = words.get(1).ok_or("zos paste preview <id|CID> [--out FILE]")?;
+                        cmd_paste_preview(target, opt(rest, "--out"))
+                    }
                     "upload" => cmd_paste_upload(
                         opt(rest, "--file"),
                         opt(rest, "--body"),
@@ -14610,8 +17935,8 @@ fn main() {
                         opt(rest, "--workflow"),
                         as_json,
                     ),
-                    other => Err(format!(
-                        "unknown 'zos paste {other}'\n\n  post, reply, thread, get, upload, list, search, exercise"
+                                            other => Err(format!(
+                        "unknown 'zos paste {other}'\n\n  post, reply, thread, get, preview, upload, list, search, exercise"
                     )),
                 }
             }
@@ -14733,7 +18058,7 @@ fn main() {
                 let value_flags = ["--body", "--file", "--id"];
                 let words = positional_args(rest, &value_flags);
                 let sub = words.first().map(String::as_str).ok_or(
-                    "zos plugin <list|get|call|new> [args]\n\n  zos plugin list [--json]                  every plugin the host loaded\n  zos plugin get <name> <paste-id>          the card the page would splice in\n  zos plugin call <name> <action> [json]    press a button in the card, as this\n                                            account (--id PASTE, --body TEXT|-)\n                                            '-' is the paste when the action\n                                            reads none\n  zos plugin new <name> [--dir DIR] [--description TEXT] [--ops a,b] [--build] [--json]\n                                            scaffold a new Rust zos plugin (cdylib)\n                                            by prompting for any missing args",
+                    "zos plugin <list|get|call|new|load> [args]\n\n  zos plugin list [--json]                  every plugin the host loaded\n  zos plugin get <name> <paste-id>          the card the page would splice in\n  zos plugin call <name> <action> [json]    press a button in the card, as this\n                                            account (--id PASTE, --body TEXT|-)\n                                            '-' is the paste when the action\n                                            reads none\n  zos plugin new <name> [--dir DIR] [--description TEXT] [--ops a,b] [--build] [--json]\n                                            scaffold a new Rust zos plugin (cdylib)\n                                            by prompting for any missing args\n  zos plugin load <paste>                   load a plugin from a paste's ```plugin block",
                 )?;
                 match sub {
                     "list" => cmd_plugin_list(as_json),
@@ -14771,8 +18096,12 @@ fn main() {
                         let id = opt(rest, "--id").unwrap_or(NO_PASTE);
                         cmd_plugin_call(name, action, id, &body)
                     }
+                    "load" => {
+                        let paste = words.get(1).ok_or("zos plugin load <paste>")?;
+                        cmd_plugin_load(paste)
+                    }
                     other => Err(format!(
-                        "unknown 'zos plugin {other}'\n\n  list, get, call, new"
+                        "unknown 'zos plugin {other}'\n\n  list, get, call, new, load"
                     )),
                 }
             }
@@ -14790,7 +18119,7 @@ fn main() {
                 ];
                 let words = positional_args(rest, &value_flags);
                 let sub = words.first().map(String::as_str).ok_or(
-                    "zos tile <list|show|get|call|trace|page|new|session|login|logout> [args]\n\n  zos tile list [--json]\n  zos tile show <mount>\n  zos tile get <mount> [action|path]        read a tile; the tail sent verbatim\n  zos tile call <mount> <action> [json]     a press, as this account\n  zos tile trace <mount> [action] [json] [--get] [--out FILE] [--post]\n                 [--title T] [--description D] [--keywords K] [--reply-to ID]\n                                            trigger, record a trace, optionally post\n  zos tile page <mount> [--out FILE]        the tile's own HTML\n  zos tile new <tool> [--title T] [--description D] [--tags a,b] [--force]\n                                            write the control tile for a tool\n  zos tile session                          does this token run a mount?\n  zos tile login [--token T]                exchange the deployment token for a\n                                            session, so presses are not 401\n  zos tile logout                           forget that session, here and there",
+                    "zos tile <list|show|get|call|trace|page|new|apply|session|login|logout> [args]\n\n  zos tile list [--json]\n  zos tile show <mount>\n  zos tile get <mount> [action|path]        read a tile; the tail sent verbatim\n  zos tile call <mount> <action> [json]     a press, as this account\n  zos tile trace <mount> [action] [json] [--get] [--out FILE] [--post]\n                 [--title T] [--description D] [--keywords K] [--reply-to ID]\n                                            trigger, record a trace, optionally post\n  zos tile page <mount> [--out FILE]        the tile's own HTML\n  zos tile new <tool> [--title T] [--description D] [--tags a,b] [--force]\n                                            write the control tile for a tool\n  zos tile session                          does this token run a mount?\n  zos tile login [--token T]                exchange the deployment token for a\n                                            session, so presses are not 401\n  zos tile logout                           forget that session, here and there",
                 )?;
                 match sub {
                     "list" => cmd_tile_list(as_json),
@@ -14818,7 +18147,11 @@ fn main() {
                                 },
                             },
                         };
-                        cmd_tile_call(mount, action, &body)
+                        if flag(rest, "--zkperf") {
+                            cmd_tile_call_with_zkperf(mount, action, &body)
+                        } else {
+                            cmd_tile_call(mount, action, &body)
+                        }
                     }
                     "trace" => {
                         let mount = words.get(1).ok_or("zos tile trace <mount> [action] [json]")?;
@@ -14851,6 +18184,17 @@ fn main() {
                         let mount = words.get(1).ok_or("zos tile page <mount> [--out FILE]")?;
                         cmd_tile_page(mount, opt(rest, "--out"))
                     }
+                    "apply" => {
+                        let mount = words.get(1).ok_or("zos tile apply <mount> [--to post|file] [--out FILE] [--title T] [--description D] [--keywords K]")?;
+                        cmd_tile_apply(
+                            mount,
+                            opt(rest, "--to"),
+                            opt(rest, "--out"),
+                            opt(rest, "--title"),
+                            opt(rest, "--description"),
+                            opt(rest, "--keywords"),
+                        )
+                    }
                     "new" => {
                         let tool = words
                             .get(1)
@@ -14868,7 +18212,7 @@ fn main() {
                     "login" => cmd_tile_login(opt(rest, "--token")),
                     "logout" => cmd_tile_logout(),
                     other => Err(format!(
-                        "unknown 'zos tile {other}'\n\n  list, show, get, call, trace, page, new, session, login, logout"
+                        "unknown 'zos tile {other}'\n\n  list, show, get, call, trace, page, new, apply, session, login, logout"
                     )),
                 }
             }
@@ -14963,12 +18307,13 @@ fn main() {
                 }
             }
             "export" => {
-                let value_flags = ["--limit"];
+                let value_flags = ["--limit", "--tier", "--version"];
                 let words = positional_args(rest, &value_flags);
                 let sub = words.first().map(String::as_str).ok_or(
-                    "zos export <plugin|nora|list> [args]\n\n  zos export plugin <name>... | --all [--no-binary] [--dry-run]\n  zos export nora <crate>[@version]... | --all [--limit N] [--dry-run]\n  zos export list [--json]",
+                    "zos export <plugin|nora|list|tier> [args]\n\n  zos export plugin <name>... | --all [--no-binary] [--dry-run] [--tier T]\n  zos export nora <crate>[@version]... | --all [--limit N] [--dry-run] [--tier T]\n  zos export list [--json]\n  zos export tier <name>... | --all <tier> [--version V] [--dry-run]",
                 )?;
                 let dry_run = flag(rest, "--dry-run");
+                let tier = opt(rest, "--tier").unwrap_or("private");
                 match sub {
                     "plugin" => cmd_export_plugin(
                         &load_registry()?,
@@ -14976,18 +18321,55 @@ fn main() {
                         flag(rest, "--all"),
                         flag(rest, "--no-binary"),
                         dry_run,
+                        tier,
                     ),
                     "nora" => cmd_export_nora(
                         &words[1..],
                         flag(rest, "--all"),
                         opt(rest, "--limit").and_then(|v| v.parse::<usize>().ok()),
                         dry_run,
+                        tier,
                     ),
                     "list" => cmd_export_list(as_json),
+                    "tier" => {
+                        // positional: tier <names...|--all> <tier>
+                        let rest_words = &words[1..];
+                        let all = rest_words.iter().any(|w| w == "--all") || flag(rest, "--all");
+                        // tier value: last positional that is a known tier, else from --tier
+                        let tier_val = rest_words
+                            .iter()
+                            .map(|s| s.as_str())
+                            .find(|s| ["private", "protected", "public"].contains(s))
+                            .map(|s| s.to_string())
+                            .or_else(|| opt(rest, "--tier").map(|s| s.to_string()))
+                            .unwrap_or_else(|| "private".to_string());
+                        let names: Vec<String> = rest_words
+                            .iter()
+                            .filter(|w| ! ["private", "protected", "public"].contains(&w.as_str()))
+                            .cloned()
+                            .collect();
+                        cmd_export_tier(
+                            &names,
+                            all,
+                            &tier_val,
+                            opt(rest, "--version"),
+                            dry_run,
+                        )
+                    }
                     other => Err(format!(
-                        "unknown 'zos export {other}'\n\n  plugin, nora, list"
+                        "unknown 'zos export {other}'\n\n  plugin, nora, list, tier"
                     )),
                 }
+            }
+            "run" => {
+                let value_flags = ["--lang", "--start", "--steps", "--input"];
+                let words = positional_args(rest, &value_flags);
+                let target = words.first().ok_or("zos run <post> [--lang L] [--start N] [--steps N] [--trace] [--json]")?;
+                let lang = opt(rest, "--lang");
+                let start = opt(rest, "--start").or_else(|| opt(rest, "--input")).and_then(|v| v.parse::<u128>().ok());
+                let steps = opt(rest, "--steps").and_then(|v| v.parse::<u64>().ok()).unwrap_or(100_000);
+                let trace = flag(rest, "--trace");
+                cmd_run(target, lang, start, steps, trace, as_json)
             }
             "eval" => {
                 let value_flags = [

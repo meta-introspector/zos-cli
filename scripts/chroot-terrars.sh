@@ -3,9 +3,11 @@
 #
 # Flow:
 #   1. (optional) nix build the flake attribute to get a toplevel
-#   2. (optional) run terrars-generate against a config to emit a stack.tf.json
-#   3. zos chroot create <name> --terrars (scaffold + MANIFEST)
-#   4. zos chroot deploy <name> (materialise the toplevel into the root)
+#   2. zos chroot create <name> --terrars (terrars crate builds stack.tf.json
+#      with a kagenti-native AgentRuntime for the chroot + unit resources)
+#   3. (optional) plugin scaffold + MANIFEST
+#   4. zos chroot deploy <name> (POSTs the AgentRuntime to kagenti-native; the
+#      unit runs `zos chroot materialise` to write the toplevel into the root)
 #
 # ENV:
 #   NAME          chroot name (default: chroot-terrars)
