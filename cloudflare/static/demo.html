@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NORA WAM Demo — Self-Hosting WASM Registry</title>
+    <style>
+        :root { --bg:#0a0a12; --bg-subtle:#12121a; --card:#1a1a2e; --border:#2a2a3e; --fg:#e8e8f0; --muted:#6a6a80; --accent:#00d4aa; --accent-dim:#00a080; --error:#ff5f5f; --success:#00d4aa; }
+        * { box-sizing: border-box; }
+        body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif; background:var(--bg); color:var(--fg); min-height:100vh; }
+        a { color:var(--accent); text-decoration:none; }
+        a:hover { text-decoration:underline; }
+        h1 { font-size:1.8rem; margin:1rem 0; }
+        .container { max-width:960px; margin:0 auto; padding:1.5rem; }
+        .grid { display:grid; gap:1rem; }
+        @media (min-width:640px) { .grid { grid-template-columns:1fr 1fr; } }
+        @media (min-width:960px) { .grid { grid-template-columns:1fr 1fr 1fr; } }
+        .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:1rem; }
+        .card h3 { margin:0 0 0.5rem 0; font-size:1rem; }
+        input, textarea, button { width:100%; padding:0.5rem; background:var(--bg-subtle); border:1px solid var(--border); border-radius:4px; color:var(--fg); font-size:0.875rem; }
+        button { cursor:pointer; }
+        button:disabled { opacity:0.4; cursor:not-allowed; }
+        button:not(:disabled):hover { background:var(--accent-dim); }
+        .mono { font-family:ui-monospace,Menlo,Monaco,Consolas,"Liberation Mono",monospace; font-size:0.75rem; }
+        .badge { display:inline-block; padding:2px 6px; background:var(--accent); color:var(--bg); border-radius:3px; font-size:0.65rem; margin-left:4px; }
+        .section { margin:2rem 0; }
+        .status { padding:0.25rem 0.5rem; background:var(--accent-dim); color:var(--accent); border-radius:4px; font-size:0.75rem; }
+        .log { height:200px; overflow:auto; background:var(--bg-subtle); border-radius:4px; padding:0.75rem; font-family:mono; font-size:0.7rem; color:var(--muted); white-space:pre-wrap; }
+        .header { padding:0.5rem 1rem; background:var(--bg-subtle); border-bottom:1px solid var(--border); margin:-1.5rem -1.5rem 1rem; display:flex; justify-content:space-between; align-items:center; }
+        .header h1 { margin:0; font-size:1.2rem; }
+        .controls { display:flex; gap:0.5rem; align-items:center; flex-wrap:wrap; }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <h1>NORA WAM Demo</h1>
+        <div class="status" id="status">loading wasm...</div>
+    </div>
+
+    <div class="container">
+        <div class="section">
+            <h2>SHA-256</h2>
+            <p>Compute the SHA-256 hex digest.</p>
+            <label>Input <span class="badge">text/file</span></label>
+            <input type="text" id="sha256-input" value="hello world" placeholder="Enter text to hash">
+            <button id="sha256-btn">Hash</button>
+            <p><strong>Result:</strong> <span id="sha256-output" class="mono"></span></p>
+        </div>
+
+        <div class="section">
+            <h2>Verify</h2>
+            <p>Verify data integrity against a pinned hash.</p>
+            <label>Data <span class="badge">text</span></label>
+            <input type="text" id="verify-data" value="abc" placeholder="Enter data to verify">
+            <label>Expected hash</label>
+            <input type="text" id="verify-input" value="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" placeholder="e.g. abc123...">
+            <button id="verify-btn">Verify</button>
+            <p><strong>Result:</strong> <span id="verify-output" class="mono"></span></p>
+        </div>
+
+        <div class="section">
+            <h2>Pin Log</h2>
+            <p>Parse NORA NDJSON pin-log format (each line: {"k":"key","h":"sha256hex"}).</p>
+            <label>NDJSON text <span class="badge">lines</span></label>
+            <textarea id="pin-input" rows="3" placeholder='{"k":"storage/pkg-a@1.0","h":"abc123"}'>{"k":"storage/pkg-a@1.0","h":"abc123"}</textarea>
+            <button id="pin-btn">Parse</button>
+            <p><strong>Pins:</strong> <span id="pin-output" class="mono"></span></p>
+        </div>
+
+        <div class="section">
+            <h2>Artifact Share</h2>
+            <p>Upload/share artifact bytes and compute their hash.</p>
+            <label>Upload <span class="badge">file</span> (max 1MB)</label>
+            <input type="file" id="file-upload" accept=".txt,.json,.csv">
+            <div id="file-info" style="margin-top:0.5rem; font-size:0.75rem; color:var(--muted);"></div>
+            <button id="file-hash-btn" disabled>Hash File</button>
+            <p><strong>File SHA-256:</strong> <span id="file-hash-output" class="mono"></span></p>
+            <p><strong>File size:</strong> <span id="file-size-output" class="mono"></span></p>
+        </div>
+
+        <div class="section" style="grid-column:1/-1;">
+            <h2>CLI Commands</h2>
+            <p>Quick access to common operations.</p>
+            <div class="controls">
+                <button id="cmd-check" class="mono" title="Check CID via IPFS">ipfs check</button>
+                <button id="cmd-recent" class="mono" title="List recent roots">ipfs recent</button>
+                <button id="cmd-dl" class="mono" title="Download CID">ipfs dl</button>
+            </div>
+        </div>
+    </div>
+
+    <script type="module">
+        import * as Nora from './nora-wasm.js';
+
+        const statusEl = document.getElementById('status');
+        const wasmUrl = 'nora.wasm';
+
+        // Show loading, then init
+        statusEl.textContent = 'initializing wasm...';
+
+        async function init() {
+            try {
+                await Nora.loadWasm(wasmUrl);
+                statusEl.textContent = 'ready';
+                statusEl.className = 'status success';
+                attachHandlers();
+            } catch(e) {
+                statusEl.textContent = `error: ${e.message}`;
+                statusEl.className = 'status error';
+            }
+        }
+
+        function attachHandlers() {
+            // SHA-256
+            document.getElementById('sha256-btn').onclick = async () => {
+                const data = document.getElementById('sha256-input').value;
+                const hex = await Nora.sha256Hex(data);
+                document.getElementById('sha256-output').textContent = hex;
+            };
+
+            // Verify
+            document.getElementById('verify-btn').onclick = async () => {
+                const data = document.getElementById('verify-data').value;
+                const hash = document.getElementById('verify-input').value;
+                const ok = await Nora.verify(data, hash);
+                document.getElementById('verify-output').textContent = ok ? '✓ PASS' : '✗ FAIL';
+            };
+
+            // Pin Log parse
+            document.getElementById('pin-btn').onclick = async () => {
+                const text = document.getElementById('pin-input').value;
+                const pins = await Nora.pinParse(text);
+                document.getElementById('pin-output').textContent = JSON.stringify(pins, null, 2);
+            };
+
+            // File hash
+            document.getElementById('file-upload').onchange = async () => {
+                const file = document.getElementById('file-upload').files[0];
+                if (!file) return;
+                document.getElementById('file-info').textContent = `File: ${file.name} • ${file.size} bytes`;
+                document.getElementById('file-hash-output').textContent = '...';
+                document.getElementById('file-size-output').textContent = '';
+                document.getElementById('file-hash-btn').disabled = false;
+            };
+
+            document.getElementById('file-hash-btn').onclick = async () => {
+                const file = document.getElementById('file-upload').files[0];
+                if (!file) return;
+                const bytes = await file.arrayBuffer();
+                const u8 = new Uint8Array(bytes);
+                const hex = await Nora.sha256Hex(u8);
+                document.getElementById('file-hash-output').textContent = hex;
+                document.getElementById('file-size-output').textContent = `${bytes.byteLength} bytes`;
+            };
+
+            // CLI commands via curl
+            document.getElementById('cmd-check').onclick = () => prompt('CID to check:', 'bafybeigdynstF...');
+            document.getElementById('cmd-recent').onclick = () => prompt('Recent roots:', 'Recent CID list');
+            document.getElementById('cmd-dl').onclick = () => prompt('CID to download:', 'bafybeigdynstF...');
+        }
+
+        init();
+    </script>
+</body>
+</html>

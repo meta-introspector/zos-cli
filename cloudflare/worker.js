@@ -4,6 +4,9 @@
 // GET /artifacts.json     artifact metadata (published to nora and IPFS too)
 // GET /api/list           list of published CIDs
 // GET /ipfs/<cid>         exact bytes of a published file, with hash headers
+// GET /demo.html          interactive NORA WAM demo
+// GET /nora.wasm          NORA registry pure functions compiled to wasm
+// GET /nora-wasm.js       JS driver for nora.wasm
 // With ?format=raw or Accept: application/vnd.ipld.raw the response is a
 // trustless raw-gateway block: the bytes are the CID block.
 
@@ -29,37 +32,58 @@ async function asset(env, path, origin) {
   return env.ASSETS.fetch(new Request(new URL(path, origin).toString()));
 }
 
+function serveFile(res, reqMethod) {
+  const h = cors(new Headers(res.headers));
+  const ct = h.get("Content-Type") || "application/octet-stream";
+  h.set("Content-Type", ct);
+  h.set("Cache-Control", "public, max-age=31536000, immutable");
+  return new Response(reqMethod === "HEAD" ? null : res.body, { status: 200, headers: h });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (request.method === "OPTIONS") {
+    const method = request.method;
+
+    if (method === "OPTIONS") {
       return new Response(null, {
         status: 204,
         headers: cors(new Headers({ "Access-Control-Max-Age": "86400" })),
       });
     }
-    if (request.method !== "GET" && request.method !== "HEAD") {
+    if (method !== "GET" && method !== "HEAD") {
       return new Response("method not allowed\n", {
         status: 405,
         headers: cors(new Headers({ "Content-Type": "text/plain" })),
       });
     }
-    if (url.pathname === "/" || url.pathname === "/index.html") {
-      const res = await asset(env, "/index.html", url.origin);
+
+    // Static assets: nora.wasm, nora-wasm.js, demo.html, index.html,
+    // artifacts.json, manifest.json, files/<cid>
+    const staticPaths = [
+      "/", "/index.html", "/demo.html", "/nora.wasm", "/nora-wasm.js",
+      "/artifacts.json", "/manifest.json",
+    ];
+    if (staticPaths.includes(url.pathname)) {
+      const res = await asset(env, url.pathname, url.origin);
       if (!res.ok) {
-        return new Response("page missing\n", { status: 404 });
+        return json(404, { error: `asset missing: ${url.pathname}` });
       }
+      const ct = url.pathname.endsWith(".wasm")
+        ? "application/wasm"
+        : url.pathname.endsWith(".js")
+          ? "application/javascript"
+          : url.pathname.endsWith(".html")
+            ? "text/html; charset=utf-8"
+            : url.pathname.endsWith(".json")
+              ? "application/json"
+              : "application/octet-stream";
       const h = cors(new Headers(res.headers));
-      h.set("Content-Type", "text/html; charset=utf-8");
-      h.set("Cache-Control", "no-cache");
-      return new Response(request.method === "HEAD" ? null : res.body, { status: 200, headers: h });
+      h.set("Content-Type", ct);
+      h.set("Cache-Control", "public, max-age=31536000, immutable");
+      return new Response(method === "HEAD" ? null : res.body, { status: 200, headers: h });
     }
-    if (url.pathname === "/artifacts.json") {
-      const res = await asset(env, "/artifacts.json", url.origin);
-      if (!res.ok) return json(404, { error: "artifacts.json is not published" });
-      const h = cors(new Headers({ "Content-Type": "application/json", "Cache-Control": "no-cache" }));
-      return new Response(request.method === "HEAD" ? null : res.body, { status: 200, headers: h });
-    }
+
     if (url.pathname === "/api/list" || url.pathname === "/manifest.json") {
       const res = await asset(env, "/manifest.json", url.origin);
       if (!res.ok) return json(404, { error: "manifest is not published" });
@@ -68,9 +92,10 @@ export default {
       const doc = { service: "zos-cli ipfs", count: cids.length, cids, files: man };
       return json(200, doc);
     }
+
     const m = url.pathname.match(/^\/ipfs\/([A-Za-z0-9]+)\/?$/);
     if (!m) {
-      return json(404, { error: "not found: GET /, /artifacts.json, /api/list, /ipfs/<cid>" });
+      return json(404, { error: "not found: GET /, /demo.html, /nora.wasm, /nora-wasm.js, /artifacts.json, /api/list, /ipfs/<cid>" });
     }
     const cid = m[1];
     const manRes = await asset(env, "/manifest.json", url.origin);
@@ -95,6 +120,6 @@ export default {
     h.set("X-Ipfs-Cid", cid);
     h.set("X-Content-Type-Options", "nosniff");
     if (meta.sha256) h.set("X-Ipfs-Sha256", meta.sha256);
-    return new Response(request.method === "HEAD" ? null : res.body, { status: 200, headers: h });
+    return new Response(method === "HEAD" ? null : res.body, { status: 200, headers: h });
   },
 };

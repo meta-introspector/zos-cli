@@ -5,7 +5,8 @@ Steps:
   1. Make build/<name> source tarball from git HEAD (not the working tree).
   2. Copy the built zos binary.
   3. PUT each file to nora raw: <NORA_URL>/raw/zos-cli/<version>/<file>.
-  4. POST each file to kant-ipfs: <IPFS_URL>/api/ipfs/add -> CID.
+  4. POST each file to kant-ipfs: <IPFS_URL>/api/ipfs/add -> CID. When that
+     API is down, fall back to raw block PUT + pin on the pastebin IPFS node.
   5. Write artifact manifest, publish it to nora and IPFS too.
   6. Copy files into cloudflare/assets/files/<cid>, write the worker CID
      manifest and the HTML page.
@@ -36,10 +37,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 CF = ROOT / "cloudflare"
 ASSETS = CF / "assets"
+STATIC = CF / "static"  # extra worker assets (demo.html, nora.wasm, nora-wasm.js)
 
 NORA_URL = os.environ.get("NORA_URL", "http://127.0.0.1:4000")
 NORA_PUBLIC = os.environ.get("NORA_PUBLIC", "https://solana.solfunmeme.com/nora")
 IPFS_URL = os.environ.get("IPFS_URL", "http://127.0.0.1:8094")
+PASTEBIN_IPFS_API = os.environ.get("PASTEBIN_IPFS_API", "http://127.0.0.1:8090")
 SOPS_REGISTRY = pathlib.Path(os.environ.get(
     "KANT_SOPS_REGISTRY", "/mnt/data1/kant/pastebin/.sops/registry.sops.yaml"))
 SOPS_AGE_KEY = pathlib.Path(os.environ.get(
@@ -169,19 +172,82 @@ def make_source_tarball(version: str) -> pathlib.Path:
     return out
 
 
+def _varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def raw_cid(data: bytes) -> str:
+    """CIDv1 of one raw block (codec 0x55, sha2-256), base32."""
+    alphabet = "abcdefghijklmnopqrstuvwxyz234567"
+    raw = b"\x01" + _varint(0x55) + b"\x12\x20" + hashlib.sha256(data).digest()
+    bits = acc = 0
+    out = []
+    for byte in raw:
+        acc = (acc << 8) | byte
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            out.append(alphabet[(acc >> bits) & 31])
+    if bits:
+        out.append(alphabet[(acc << (5 - bits)) & 31])
+    return "b" + "".join(out)
+
+
+def ipfs_write_token() -> str:
+    t = os.environ.get("IPFS_WRITE_TOKEN", "").strip()
+    if t:
+        return t
+    env = dict(os.environ)
+    env["SOPS_AGE_KEY_FILE"] = str(SOPS_AGE_KEY)
+    proc = subprocess.run(["sops", "-d", "--extract", '["IPFS_WRITE_TOKEN"]',
+                           str(SOPS_REGISTRY)], capture_output=True, text=True, env=env)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        die(f"no IPFS_WRITE_TOKEN in the sops registry: {(proc.stderr or '').strip()[-200:]}")
+    return proc.stdout.strip().strip('"')
+
+
+def pastebin_ipfs_add(data: bytes) -> str:
+    """Put one raw block (<= 16 MiB) on the pastebin IPFS node and pin it."""
+    if len(data) > 16 * 1024 * 1024:
+        die(f"file is {len(data)} bytes: too big for the pastebin raw-block fallback")
+    cid = raw_cid(data)
+    tok = ipfs_write_token()
+    for url, body in ((f"{PASTEBIN_IPFS_API}/api/ipfs/block/{cid}", data),
+                      (f"{PASTEBIN_IPFS_API}/api/ipfs/pin/{cid}", b"")):
+        req = urllib.request.Request(url, data=body, method="PUT" if body else "POST")
+        req.add_header("x-ipfs-token", tok)
+        if body:
+            req.add_header("Content-Type", "application/octet-stream")
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                r.read()
+        except Exception as exc:
+            die(f"pastebin ipfs {url}: {exc}")
+    return cid
+
+
 def publish_file(path: pathlib.Path, version: str, role: str, mime: str) -> dict:
     data = path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     nora_key = f"zos-cli/{version}/{path.name}"
     nora_url = f"{NORA_URL}/raw/{nora_key}"
     nora_put(nora_key, data)
+    cid = None
     try:
         added = http_post_json(f"{IPFS_URL}/api/ipfs/add", data)
+        cid = added.get("cid") or added.get("Cid") or added.get("Hash")
     except Exception as exc:
-        die(f"ipfs add failed for {path.name}: {exc}")
-    cid = added.get("cid") or added.get("Cid") or added.get("Hash")
+        say(f"ipfs add at {IPFS_URL} failed ({exc}); using pastebin block PUT + pin")
     if not cid:
-        die(f"ipfs add returned no cid for {path.name}: {added}")
+        cid = pastebin_ipfs_add(data)
     entry = {
         "name": path.name,
         "role": role,
@@ -329,7 +395,8 @@ def deploy_worker():
 def verify(entries: list[dict], artifacts: dict, worker_base: str) -> list[str]:
     errors = []
     # Page, metadata, list
-    for path in ("/", "/artifacts.json", "/api/list"):
+    for path in ("/", "/artifacts.json", "/api/list", "/demo.html",
+                 "/nora.wasm", "/nora-wasm.js"):
         code, body = http_get(worker_base + path, timeout=30)
         if code != 200:
             errors.append(f"{path}: HTTP {code}")
@@ -378,6 +445,11 @@ def main() -> int:
     shutil.rmtree(ASSETS, ignore_errors=True)
     ASSETS.mkdir(parents=True, exist_ok=True)
     (ASSETS / "files").mkdir(parents=True, exist_ok=True)
+    # Static worker assets that are not part of the artifact manifest.
+    if STATIC.is_dir():
+        for extra in sorted(STATIC.iterdir()):
+            if extra.is_file():
+                shutil.copy2(extra, ASSETS / extra.name)
 
     source = make_source_tarball(args.version)
     bin_out = BUILD / f"zos-{args.version}-x86_64-linux"

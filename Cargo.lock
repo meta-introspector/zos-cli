@@ -593,6 +593,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nora-wasm"
+version = "0.1.0"
+
+[[package]]
 name = "num-traits"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1386,7 +1390,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zos-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libloading",
  "serde",
