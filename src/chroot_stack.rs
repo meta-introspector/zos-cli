@@ -162,15 +162,28 @@ pub fn agent_body(
         command.push("--toplevel".to_string());
         command.push(tl.to_string());
     }
+    agent_body_command(
+        name,
+        command,
+        vec![
+            ("CHROOT_MACHINE".to_string(), name.to_string()),
+            ("CHROOT_ROOT".to_string(), root.display().to_string()),
+        ],
+    )
+}
+
+/// Build an `AgentRuntime` body that runs an arbitrary command for one chroot.
+pub fn agent_body_command(
+    name: &str,
+    command: Vec<String>,
+    env: Vec<(String, String)>,
+) -> Value {
     json!({
         "name": agent_name(name),
         "namespace": "default",
         "nixPackage": "",
         "command": command,
-        "env": [
-            { "name": "CHROOT_MACHINE", "value": name },
-            { "name": "CHROOT_ROOT", "value": root.display().to_string() },
-        ],
+        "env": env.into_iter().map(|(n, v)| json!({ "name": n, "value": v })).collect::<Vec<_>>(),
         "ports": [],
         "systemdOverrides": { "restartPolicy": "no" },
     })

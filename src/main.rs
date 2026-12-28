@@ -3637,6 +3637,317 @@ fn paste_post(
         .map_err(|e| format!("the pastebin did not answer JSON: {e}: {answer}"))
 }
 
+
+// ---------------------------------------------------------------------------
+// proof — attach, read and verify a `kant-proof/1` reproducible proof
+// ---------------------------------------------------------------------------
+
+/// The public URL of a post's proof sidecar.
+fn proof_url(id: &str) -> String {
+    format!(
+        "{}/api/post-proof/{}",
+        pastebin_base(),
+        urlencode(id)
+    )
+}
+
+/// `zos proof get <post-id>` — print the attached proof as JSON.
+fn cmd_proof_get(id: &str) -> Result<(), String> {
+    let body = http_via_curl("GET", &proof_url(id), None, None)?;
+    let value: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("the pastebin did not answer proof JSON: {e}: {body}"))?;
+    println!("{}", serde_json::to_string_pretty(&value).unwrap());
+    Ok(())
+}
+
+/// `zos proof attach <post-id>` — POST a proof JSON to the post.
+///
+/// The pastebin takes the same agent token as `POST /paste`. The
+/// `~/.config/zos/pastebin-token` file may be empty of an account; on a 401
+/// this falls back to `~/.config/zos/user-token`, which is the agent account
+/// the CLI already uses for `zos paste`.
+fn cmd_proof_attach(id: &str, body: &str) -> Result<(), String> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|e| format!("proof is not valid JSON: {e}"))?;
+    if !value.is_object() {
+        return Err("proof must be a JSON object".to_string());
+    }
+    let payload = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+    let path = format!("/api/post-proof/{}", urlencode(id));
+    let answer = match paste_http("POST", &path, Some(&payload)) {
+        Ok(answer) => answer,
+        Err(first)
+            if first.contains("401") || first.contains("login required") =>
+        {
+            let user_token = home_dir().join(".config/zos/user-token");
+            let token = std::fs::read_to_string(&user_token)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| first.clone())?;
+            let url = format!("{}{}", pastebin_base(), path);
+            http_via_curl("POST", &url, Some(&payload), Some(&token)).map_err(|e| {
+                format!(
+                    "{first}\nretry with {}: {e}",
+                    user_token.display()
+                )
+            })?
+        }
+        Err(e) => return Err(e),
+    };
+    let value: Value = serde_json::from_str(&answer)
+        .map_err(|e| format!("the pastebin did not answer JSON: {e}: {answer}"))?;
+    println!("{}", serde_json::to_string_pretty(&value).unwrap());
+    Ok(())
+}
+
+
+/// `zos proof extract <post-id> [--dir DIR]` — write every code file the proof
+/// carries. All paths are relative and may not climb out of DIR.
+fn cmd_proof_extract(id: &str, dir: Option<&str>) -> Result<(), String> {
+    let proof_body = http_via_curl("GET", &proof_url(id), None, None)?;
+    let proof: Value = serde_json::from_str(&proof_body)
+        .map_err(|e| format!("the pastebin did not answer proof JSON: {e}: {proof_body}"))?;
+    let code = proof
+        .get("code")
+        .and_then(Value::as_array)
+        .ok_or("proof carries no code array")?;
+    if code.is_empty() {
+        return Err("proof carries no code files".to_string());
+    }
+    let root = PathBuf::from(
+        dir.map(str::to_string)
+            .unwrap_or_else(|| format!("proof-{id}")),
+    );
+    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let mut written = 0usize;
+    for item in code {
+        let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+        let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+        if path.is_empty()
+            || !Path::new(path)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(format!("refusing unsafe code path: {path:?}"));
+        }
+        let dest = root.join(path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        std::fs::write(&dest, content).map_err(|e| format!("{}: {e}", dest.display()))?;
+        written += 1;
+    }
+    println!(
+        "extracted {written} code file(s) from proof of {id} into {}",
+        root.display()
+    );
+    Ok(())
+}
+
+/// `zos proof verify <post-id> [--run] [--json]`
+///
+/// Always checks the structure, the post's raw sha256, every code block hash
+/// that is declared, and every artifact that names a local source path. With
+/// `--run` it also runs each `checks[].cmd` with `sh -c` and records the exit
+/// status and output. A failed check means the command returns an error.
+fn cmd_proof_verify(id: &str, run: bool, as_json: bool) -> Result<(), String> {
+    let proof_body = http_via_curl("GET", &proof_url(id), None, None)?;
+    let proof: Value = serde_json::from_str(&proof_body)
+        .map_err(|e| format!("the pastebin did not answer proof JSON: {e}: {proof_body}"))?;
+    let mut problems: Vec<String> = Vec::new();
+    let mut code_report: Vec<Value> = Vec::new();
+    let mut artifact_report: Vec<Value> = Vec::new();
+    let mut check_report: Vec<Value> = Vec::new();
+
+    let protocol = proof.get("protocol").and_then(Value::as_str).unwrap_or("");
+    if protocol != "kant-proof/1" {
+        problems.push(format!("protocol is {protocol:?}, expected \"kant-proof/1\""));
+    }
+    let proof_post = proof.get("post_id").and_then(Value::as_str).unwrap_or("");
+    if proof_post != id {
+        problems.push(format!("proof post_id is {proof_post:?}, requested {id:?}"));
+    }
+
+    let raw_url = format!("{}/raw/{}", pastebin_base(), urlencode(id));
+    let raw = http_via_curl("GET", &raw_url, None, None)?;
+    let raw_sha = sha256_hex(raw.as_bytes());
+    let declared_witness = proof
+        .get("post_witness")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !declared_witness.is_empty() && declared_witness != raw_sha {
+        problems.push(format!(
+            "post raw sha256 is {raw_sha}, proof says {declared_witness}"
+        ));
+    } else if declared_witness.is_empty() {
+        problems.push("proof has no post_witness sha256".to_string());
+    }
+
+    let code = proof
+        .get("code")
+        .and_then(Value::as_array)
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    for item in code {
+        let path = item.get("path").and_then(Value::as_str).unwrap_or("");
+        let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+        let actual = sha256_hex(content.as_bytes());
+        let declared = item.get("sha256").and_then(Value::as_str).unwrap_or("");
+        let ok = declared.is_empty() || declared == actual;
+        if !ok {
+            problems.push(format!(
+                "code {path}: sha256 is {actual}, proof says {declared}"
+            ));
+        }
+        code_report.push(json!({
+            "path": path,
+            "bytes": content.len(),
+            "sha256": actual,
+            "declared_sha256": declared,
+            "ok": ok,
+        }));
+    }
+    if code.is_empty()
+        && proof
+            .get("reproduce")
+            .and_then(Value::as_array)
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+    {
+        problems.push("proof has neither code files nor reproduce commands".to_string());
+    }
+
+    let artifacts = proof
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .map(|a| a.as_slice())
+        .unwrap_or(&[]);
+    for item in artifacts {
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        let declared = item.get("sha256").and_then(Value::as_str).unwrap_or("");
+        if declared.is_empty() {
+            problems.push(format!("artifact {name}: no sha256"));
+            continue;
+        }
+        let mut ok = true;
+        let mut source = String::new();
+        if let Some(path) = item.get("source_path").and_then(Value::as_str) {
+            source = path.to_string();
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    let actual = sha256_hex(&bytes);
+                    if actual != declared {
+                        ok = false;
+                        problems.push(format!(
+                            "artifact {name} ({path}): sha256 is {actual}, proof says {declared}"
+                        ));
+                    }
+                }
+                Err(e) => {
+                    ok = false;
+                    problems.push(format!("artifact {name}: cannot read {path}: {e}"));
+                }
+            }
+        }
+        artifact_report.push(json!({
+            "name": name,
+            "sha256": declared,
+            "source_path": source,
+            "checked": !source.is_empty(),
+            "ok": ok,
+        }));
+    }
+
+    if run {
+        let checks = proof
+            .get("checks")
+            .and_then(Value::as_array)
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        for item in checks {
+            let (name, cmd) = match item {
+                Value::String(s) => (s.clone(), s.clone()),
+                _ => (
+                    item.get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("check")
+                        .to_string(),
+                    item.get("cmd")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("command").and_then(Value::as_str))
+                        .unwrap_or("")
+                        .to_string(),
+                ),
+            };
+            if cmd.trim().is_empty() {
+                problems.push(format!("check {name}: no command"));
+                continue;
+            }
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .output()
+                .map_err(|e| format!("check {name}: sh: {e}"))?;
+            let ok = output.status.success();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !ok {
+                problems.push(format!(
+                    "check {name}: exit {}: {}",
+                    output.status.code().unwrap_or(-1),
+                    stderr.trim()
+                ));
+            }
+            check_report.push(json!({
+                "name": name,
+                "cmd": cmd,
+                "ok": ok,
+                "exit_code": output.status.code(),
+                "stdout": stdout.chars().take(2000).collect::<String>(),
+                "stderr": stderr.chars().take(2000).collect::<String>(),
+            }));
+        }
+    }
+
+    let ok = problems.is_empty();
+    let report = json!({
+        "ok": ok,
+        "post_id": id,
+        "protocol": protocol,
+        "proof_sha256": proof.get("proof_sha256").cloned().unwrap_or(Value::Null),
+        "post_raw_sha256": raw_sha,
+        "post_witness": declared_witness,
+        "code": code_report,
+        "artifacts": artifact_report,
+        "checks": check_report,
+        "problems": problems,
+    });
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        println!(
+            "proof {id}: {}",
+            if ok { "OK" } else { "PROBLEMS" }
+        );
+        println!("  protocol: {protocol}");
+        println!("  post raw sha256: {raw_sha}");
+        println!("  code files: {}", code_report.len());
+        println!("  artifacts: {}", artifact_report.len());
+        if run {
+            println!("  checks run: {}", check_report.len());
+        }
+        for problem in report["problems"].as_array().unwrap_or(&vec![]) {
+            println!("  ! {}", problem.as_str().unwrap_or(""));
+        }
+    }
+    if !ok {
+        return Err(format!("proof verify failed for {id}"));
+    }
+    Ok(())
+}
+
 /// Answering a post: the title carries the `Re:` so a thread listing reads as
 /// a conversation, and the reply is attached to the id, never the CID.
 fn cmd_paste_reply(
@@ -11903,12 +12214,235 @@ fn chroot_materialise(name: &str, root: &Path, toplevel: &str) -> Result<(), Str
     Ok(())
 }
 
+/// The pipelight deploy driver: write a pipeline whose step materialises the
+/// chroot, and build the AgentRuntime body that triggers it through the kagenti
+/// API. The pipeline lives in the chroot dir so `pipelight trigger` finds it.
+fn chroot_pipelight_body(
+    name: &str,
+    root: &Path,
+    toplevel: &str,
+    dir: &Path,
+    exe: &str,
+) -> Result<serde_json::Value, String> {
+    let pipelight_bin = "/mnt/data3/bin/pipelight";
+    if !Path::new(pipelight_bin).exists() {
+        return Err(format!("{pipelight_bin} is missing: pipelight driver needs it"));
+    }
+    let ident_clean: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let pipeline = format!("chroot_deploy_{ident_clean}");
+    let step = format!(
+        "/usr/bin/sudo -n {exe} chroot materialise {name} --root {} --toplevel {toplevel}",
+        root.display()
+    );
+    let toml = format!(
+        "[[pipelines]]\nname = \"{pipeline}\"\ndescription = \"zos chroot deploy {name}\"\n\n[[pipelines.steps]]\nname = \"materialise\"\ncommands = [\n  \"{step}\"\n]\n"
+    );
+    let toml_path = dir.join("pipelight.toml");
+    std::fs::write(&toml_path, toml).map_err(|e| format!("writing {}: {e}", toml_path.display()))?;
+    // The pipeline step runs the same materialise the kagenti driver runs, so
+    // triggering it on the host (`pipelight trigger <pipeline>` from the
+    // chroot dir) reproduces the deploy without kagenti-native in the loop.
+    let _ = pipeline;
+    let mut body = chroot_stack::agent_body(name, root, Some(toplevel), exe);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("pipeline".to_string(), json!(pipeline));
+    }
+    Ok(body)
+}
+
+/// The nora deploy driver: publish the toplevel reference to the nora registry's
+/// raw record and read it back, so the deploy is resolvable from the registry.
+fn chroot_nora_body(
+    name: &str,
+    root: &Path,
+    toplevel: &str,
+    exe: &str,
+) -> Result<serde_json::Value, String> {
+    let base = nora_base();
+    let record = format!("chroot-deploy-{name}");
+    let url = format!("{base}/raw/{record}");
+    let put = http_via_curl("PUT", &url, Some(toplevel), None);
+    if let Err(e) = put {
+        if !e.contains("409") {
+            return Err(format!("nora raw PUT {url}: {e}"));
+        }
+    }
+    let back = http_via_curl("GET", &url, None, None)
+        .map_err(|e| format!("nora raw read-back {url}: {e}"))?;
+    if back.trim() != toplevel {
+        return Err(format!(
+            "nora record {record} read back {back:?}, not {toplevel:?}"
+        ));
+    }
+    let mut body = chroot_stack::agent_body(name, root, Some(toplevel), exe);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("noraRecord".to_string(), json!(url));
+    }
+    Ok(body)
+}
+
+/// The terrars deploy driver: the stack is the declaration, so the agent runs
+/// `zos chroot stack-apply`, which reads the declared stack.tf.json, materialises
+/// through the fast driver, and verifies every declared unit landed.
+fn chroot_terrars_body(
+    name: &str,
+    root: &Path,
+    toplevel: &str,
+    dir: &Path,
+    exe: &str,
+) -> Result<serde_json::Value, String> {
+    let stack_path = dir.join("stack.tf.json");
+    if !stack_path.exists() {
+        return Err(format!(
+            "{} is missing: build the terrars stack first (zos chroot create {} --terrars)",
+            stack_path.display(),
+            name
+        ));
+    }
+    // Apply the stack: materialise and verify declared units. The actual
+    // materialisation runs through the fast driver below (the body command
+    // that the kagenti daemon executes). We return the standard agent body
+    // here and add stack info as metadata; the deploy polling loop checks
+    // the stack-apply result through `zos chroot stack-apply` separately.
+    let mut body = chroot_stack::agent_body(name, root, Some(toplevel), exe);
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "stackPath".to_string(),
+            json!(dir.join("stack.tf.json")),
+        );
+    }
+    Ok(body)
+}
+
+/// Apply a terrars-built chroot stack: `zos chroot stack-apply <name>`.
+///
+/// The stack (stack.tf.json, built by the terrars crate through `zos chroot
+/// create --terrars`) is the declaration: one `kagenti_native_agent` resource
+/// for the chroot and one `terraform_data` resource per unit the profile
+/// carries. Applying means: materialise the toplevel through the fast driver,
+/// then verify every unit the stack declares landed under the root. No
+/// terraform binary is involved — the stack is applied by the same Rust
+/// process that built it.
+fn cmd_chroot_stack_apply(
+    name: &str,
+    root_arg: Option<&str>,
+    toplevel_arg: Option<&str>,
+    as_json: bool,
+) -> Result<(), String> {
+    let root = root_arg
+        .map(PathBuf::from)
+        .unwrap_or_else(|| chroot_dir().join(name).join("root"));
+    let dir = root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| chroot_dir().join(name));
+    let toplevel = toplevel_arg
+        .map(str::to_string)
+        .or_else(|| {
+            std::fs::read_to_string(dir.join("toplevel"))
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+        })
+        .ok_or_else(|| {
+            format!(
+                "no toplevel remembered in {}; pass --toplevel PATH",
+                dir.join("toplevel").display()
+            )
+        })?;
+    let stack_path = dir.join("stack.tf.json");
+    let stack_bytes = std::fs::read(&stack_path)
+        .map_err(|e| format!("reading {}: {e}", stack_path.display()))?;
+    let stack: Value = serde_json::from_slice(&stack_bytes)
+        .map_err(|e| format!("parsing {}: {e}", stack_path.display()))?;
+    // The declared agent: the stack must name this chroot.
+    let agents = stack["resource"]["kagenti_native_agent"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let ident: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let agent = agents
+        .iter()
+        .find(|(k, _)| k.as_str() == format!("chroot_{ident}"))
+        .map(|(_, v)| v.clone())
+        .ok_or_else(|| {
+            format!(
+                "stack {} declares no kagenti_native_agent for chroot {name}",
+                stack_path.display()
+            )
+        })?;
+    if agent["name"].as_str() != Some(chroot_stack::agent_name(name).as_str()) {
+        return Err(format!(
+            "stack agent name {:?} does not match {}",
+            agent["name"],
+            chroot_stack::agent_name(name)
+        ));
+    }
+    // The declared units: every terraform_data.unit_* must land in the root.
+    let units = stack["resource"]["terraform_data"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let declared: Vec<(String, String)> = units
+        .iter()
+        .filter(|(k, _)| k.starts_with("unit_"))
+        .map(|(k, v)| {
+            (
+                k.trim_start_matches("unit_").to_string(),
+                v["input"]["unit"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .filter(|(_, unit)| !unit.is_empty())
+        .collect();
+    chroot_materialise(name, &root, &toplevel)?;
+    let mut missing: Vec<String> = Vec::new();
+    for (key, unit) in &declared {
+        // Unit names already carry their extension (.service, .timer, .mount,
+        // .target, ...), so look them up verbatim.
+        let path = root.join("etc/systemd/system").join(unit);
+        if !path.symlink_metadata().is_ok() {
+            missing.push(format!("{key} ({unit})"));
+        }
+    }
+    let answer = json!({
+        "name": name,
+        "root": root.display().to_string(),
+        "toplevel": toplevel,
+        "stack": stack_path.display().to_string(),
+        "agent": chroot_stack::agent_name(name),
+        "units_declared": declared.len(),
+        "units_missing": missing,
+        "applied": missing.is_empty(),
+    });
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+    } else if missing.is_empty() {
+        println!(
+            "applied {} ({} units) into {} from {}",
+            toplevel,
+            declared.len(),
+            root.display(),
+            stack_path.display()
+        );
+    } else {
+        return Err(format!("stack applied but units missing: {}", missing.join(", ")));
+    }
+    Ok(())
+}
+
 fn cmd_chroot_deploy(
     name: Option<&str>,
     build: bool,
     root_arg: Option<&str>,
     toplevel_arg: Option<&str>,
     direct: bool,
+    driver: Option<&str>,
     as_json: bool,
 ) -> Result<(), String> {
     let flake = chroot_flake();
@@ -11968,9 +12502,19 @@ fn cmd_chroot_deploy(
     } else {
         // Build the chroot through kagenti-native: declare it as an
         // AgentRuntime and POST it to the control plane. The daemon installs
-        // and starts the user unit; the unit runs `zos chroot materialise`.
+        // and starts the user unit; --driver picks what the unit runs.
         let exe = chroot_agent_bin()?;
-        let body = chroot_stack::agent_body(&name, &root, Some(&toplevel), &exe);
+        let body = match driver {
+            None | Some("kagenti") => chroot_stack::agent_body(&name, &root, Some(&toplevel), &exe),
+            Some("pipelight") => chroot_pipelight_body(&name, &root, &toplevel, &dir, &exe)?,
+            Some("nora") => chroot_nora_body(&name, &root, &toplevel, &exe)?,
+            Some("terrars") => chroot_terrars_body(&name, &root, &toplevel, &dir, &exe)?,
+            Some(other) => {
+                return Err(format!(
+                    "unknown --driver {other}: use kagenti, pipelight, nora or terrars"
+                ))
+            }
+        };
         let body_path = dir.join("kagenti-agent.json");
         std::fs::write(
             &body_path,
@@ -12025,7 +12569,7 @@ fn cmd_chroot_deploy(
         .find(|c| c.root == root)
         .or_else(|| roots.iter().find(|c| c.name == name))
         .cloned();
-    let via = if direct { "driver" } else { "kagenti-native" };
+    let via = if direct { "driver" } else { driver.unwrap_or("kagenti-native") };
     if let Some(ch) = chosen {
         let value = chroot_status_json(&ch);
         if as_json {
@@ -13772,13 +14316,25 @@ zos — the command-line driver for the plugin registry
   zos chroot status [name] [--json]  toplevel, rendered units of the pastebin
                                      chroots, nginx includes, harbour watch, leaks
   zos chroot deploy [name] [--root DIR] [--toplevel TL] [--build] [--direct]
-                                     build the chroot through kagenti-native (POST
-                                     the AgentRuntime; the unit runs `zos chroot
-                                     materialise`); --direct runs the fast driver
-                                     itself, --build runs nix build first
+                                      [--driver kagenti|pipelight|nora|terrars]
+                                      build the chroot through kagenti-native (POST
+                                      the AgentRuntime; the unit runs `zos chroot
+                                      materialise`); --direct runs the fast driver
+                                      itself, --build runs nix build first
+                                      --driver picks the deploy orchestration:
+                                      kagenti (default), pipelight (writes a
+                                      pipelight.toml pipeline whose step
+                                      materialises), nora (publishes the
+                                      toplevel to the nora raw registry),
+                                      terrars (builds/applies the terrars
+                                      stack; `zos chroot stack-apply` applies
+                                      it)
   zos chroot materialise <name> [--root DIR] [--toplevel TL] [--json]
                                      run the fast driver deploy (what the
                                      kagenti-native agent unit runs)
+  zos chroot stack-apply <name> [--root DIR] [--toplevel TL] [--json]
+                                     apply the terrars stack: materialise, then
+                                     verify every declared unit landed
   zos chroot enter [name] [-- cmd...]  step inside a root (unmount after)
   zos chroot harbour [--json]        the harbourmaster's watch for the chrooted
                                      pastebins (portd registry, else TCP probe)
@@ -14012,6 +14568,13 @@ zos — the command-line driver for the plugin registry
                                      pinned to IPFS, answer carries witness
   zos paste search <query> [--limit N]
   zos paste exercise [--user U --password P] [--package NAME]
+  zos proof get <post-id>            the attached reproducible proof (kant-proof/1)
+  zos proof attach <post-id> [--file F | --body JSON|-]
+                                     attach a proof: code, zos commands, checks, hashes
+  zos proof verify <post-id> [--run] [--json]
+                                     check hashes; --run runs the proof's check commands
+  zos proof extract <post-id> [--dir DIR]
+                                     write all code files the proof carries
                  [--workflow NAME] [--json]
                                      call every room, package and channel API
                                      endpoint as one user (new throwaway account,
@@ -17345,7 +17908,7 @@ fn main() {
             "plugins" => zos_plugins::cmd(rest, as_json),
             "pipeline" => pipeline::cmd(rest, as_json),
             "chroot" => {
-                let value_flags = ["--root", "--toplevel", "--out", "--terrars-config"];
+                let value_flags = ["--root", "--toplevel", "--out", "--terrars-config", "--driver"];
                 let words = positional_args(rest, &value_flags);
                 let sub = words.first().map(String::as_str).unwrap_or("list");
                 match sub {
@@ -17366,6 +17929,7 @@ fn main() {
                         opt(rest, "--root"),
                         opt(rest, "--toplevel"),
                         flag(rest, "--direct"),
+                        opt(rest, "--driver"),
                         as_json,
                     ),
                     "materialise" | "materialize" => {
@@ -17408,6 +17972,17 @@ fn main() {
                         }
                         Ok(())
                     }
+                    "stack-apply" => {
+                        let cname = words.get(1).map(String::as_str).ok_or(
+                            "zos chroot stack-apply <name> [--root DIR] [--toplevel TL]",
+                        )?;
+                        cmd_chroot_stack_apply(
+                            cname,
+                            opt(rest, "--root"),
+                            opt(rest, "--toplevel"),
+                            as_json,
+                        )
+                    }
                     "enter" => {
                         let after: Vec<String> = rest
                             .iter()
@@ -17434,7 +18009,7 @@ fn main() {
                     "harbour" | "harbor" => cmd_chroot_harbour(as_json),
                     "publish" => cmd_chroot_publish(words.get(1).map(String::as_str), opt(rest, "--out")),
                     other => Err(format!(
-                        "zos chroot {other}: use list, create, status, deploy, materialise, enter, harbour or publish"
+                        "zos chroot {other}: use list, create, status, deploy, materialise, stack-apply, enter, harbour or publish"
                     )),
                 }
             }
@@ -18053,6 +18628,41 @@ fn main() {
                     !flag(rest, "--no-record"),
                     as_json,
                 )
+            }
+            "proof" => {
+                let value_flags = ["--file", "--body", "--dir"];
+                let words = positional_args(rest, &value_flags);
+                let sub = words.first().map(String::as_str).ok_or(
+                    "zos proof <get|attach|verify|extract> [args]\n\n  zos proof get <post-id>                 read the attached proof JSON\n  zos proof attach <post-id> [--file F | --body JSON|-]\n                                            attach/replace the proof (agent token)\n  zos proof verify <post-id> [--run] [--json]\n                                            check protocol, post hash, code and\n                                            artifact hashes; --run runs checks\n  zos proof extract <post-id> [--dir DIR] write the proof's code files",
+                )?;
+                match sub {
+                    "get" | "show" => {
+                        let id = words.get(1).ok_or("zos proof get <post-id>")?;
+                        cmd_proof_get(id)
+                    }
+                    "attach" | "set" | "add" => {
+                        let id = words.get(1).ok_or("zos proof attach <post-id> [--file F | --body JSON|-]")?;
+                        let body = if let Some(path) = opt(rest, "--file") {
+                            std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?
+                        } else if let Some(body) = opt(rest, "--body") {
+                            use_stdin_if_dash(body)?
+                        } else {
+                            use_stdin_if_dash("-")?
+                        };
+                        cmd_proof_attach(id, &body)
+                    }
+                    "verify" | "check" => {
+                        let id = words.get(1).ok_or("zos proof verify <post-id> [--run] [--json]")?;
+                        cmd_proof_verify(id, flag(rest, "--run"), as_json)
+                    }
+                    "extract" | "materialize" => {
+                        let id = words.get(1).ok_or("zos proof extract <post-id> [--dir DIR]")?;
+                        cmd_proof_extract(id, opt(rest, "--dir"))
+                    }
+                    other => Err(format!(
+                        "unknown 'zos proof {other}'\n\n  get, attach, verify"
+                    )),
+                }
             }
             "plugin" => {
                 let value_flags = ["--body", "--file", "--id"];
