@@ -86,8 +86,9 @@ zos publish all [--dir DIR] [--binary PATH] [--skip-deploy]
 Run these from the repository root (or pass `--dir`). `zos publish all` reuses
 the script, so the source tarball, hashes, and CIDs match the script's output.
 
-The Worker also serves `/demo.html`, `/nora.wasm` and `/nora-wasm.js` (the NORA
-WAM demo and the wasm built from `crates/nora-wasm`). Keep those three files in
+The Worker also serves `/demo` (from `demo.html`), `/nora.wasm` and
+`/nora-wasm.js` (the NORA WAM demo and the wasm built from `crates/nora-wasm`).
+Keep those three files in
 `cloudflare/static/`; the publish script copies them into the Worker assets.
 IPFS adds use `IPFS_URL/api/ipfs/add`; when that API is not running, the script
 falls back to raw-block PUT + pin on the pastebin IPFS node

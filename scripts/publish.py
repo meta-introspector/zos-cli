@@ -311,6 +311,7 @@ def write_page(manifest: dict, worker_base: str) -> pathlib.Path:
 <p>Source repository: <a href="{html.escape(manifest["repo"])}">{html.escape(manifest["repo"])}</a><br>
 Artifact manifest: <a href="/artifacts.json">/artifacts.json</a> ·
 CID list: <a href="/api/list">/api/list</a></p>
+<p>NORA WAM demo: <a href="/demo.html">/demo.html</a> (wasm at <code>/nora.wasm</code>).</p>
 
 <h2>Files</h2>
 <table>
@@ -395,7 +396,9 @@ def deploy_worker():
 def verify(entries: list[dict], artifacts: dict, worker_base: str) -> list[str]:
     errors = []
     # Page, metadata, list
-    for path in ("/", "/artifacts.json", "/api/list", "/demo.html",
+    # Cloudflare Static Assets serve /demo (demo.html) directly and redirect
+    # /demo.html to /demo, so check /demo for the demo page.
+    for path in ("/", "/artifacts.json", "/api/list", "/demo",
                  "/nora.wasm", "/nora-wasm.js"):
         code, body = http_get(worker_base + path, timeout=30)
         if code != 200:
