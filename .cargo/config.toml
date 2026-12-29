@@ -1,0 +1,10 @@
+# Crates come from nora, the local registry, over its public HTTPS endpoint
+# (the flake does the same for Nix builds). Do not vendor them into git.
+[source.crates-io]
+replace-with = "nora"
+
+[source.nora]
+registry = "sparse+https://solana.solfunmeme.com/nora/cargo/index/"
+
+[target.wasm32-unknown-unknown]
+linker = "/nix/store/1g02802lpaj3xi1ndr8krmn309cwrzin-lld-23.1.7/bin/wasm-ld"

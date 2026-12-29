@@ -11,8 +11,36 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; };
-        craneLib = crane.mkLib pkgs;
-        src = self;
+        craneLibOrig = crane.mkLib pkgs;
+        # Every crate comes from nora, the local registry, over HTTPS. Cargo.lock
+        # names the crates.io source, so point that source's downloads at the
+        # nora download endpoint; the sha256 in Cargo.lock still checks the bytes.
+        # The vendor/ directory stays out of git (the vendored crates are
+        # published to nora first).
+        craneLib = craneLibOrig.appendCrateRegistries [
+          (craneLibOrig.registryFromDownloadUrl {
+            indexUrl = "https://github.com/rust-lang/crates.io-index";
+            dl = "https://solana.solfunmeme.com/nora/cargo/api/v1/crates/{crate}/{version}/download";
+          })
+        ];
+        # Keep .cargo/config.toml (local cargo points at nora) and vendor/ out of
+        # the sandbox source; crane writes its own offline config for the
+        # vendored sources it fetched from nora.
+        src = pkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter =
+            path: _type:
+            let
+              base = baseNameOf (toString path);
+            in
+            !(builtins.elem base [
+              ".cargo"
+              "vendor"
+              "target"
+              "build"
+              "result"
+            ]);
+        };
         commonArgs = {
           inherit src;
           strictDeps = true;
