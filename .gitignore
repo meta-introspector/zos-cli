@@ -7,3 +7,7 @@
 /result
 .cargo/config.toml
 .wrangler/
+
+# Vendored crates — split off; nora store serves nix/cargo builds (gitplan P1).
+# Regenerate with: cargo vendor vendor/
+vendor/
