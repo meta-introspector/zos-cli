@@ -14319,10 +14319,110 @@ fn bootstrap_zos_page(artifacts: &Value) -> String {
     )
 }
 
+/// The `cksum` nora's sparse index holds for one crate version, if any.
+fn bootstrap_zos_crate_cksum(nora_base: &str, name: &str, version: &str) -> Option<String> {
+    let url = format!(
+        "{}/cargo/index/{}",
+        nora_base.trim_end_matches('/'),
+        nora_index_path(name)
+    );
+    let (code, body) = curl_get_bytes(&url).ok()?;
+    if code != 200 {
+        return None;
+    }
+    for line in String::from_utf8_lossy(&body).lines() {
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            if value.get("vers").and_then(Value::as_str) == Some(version) {
+                return Some(
+                    value
+                        .get("cksum")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// Publish the crate at `dir` to nora's cargo registry when that version is not
+/// in the sparse index yet, then check that the index `cksum` matches the
+/// downloaded `.crate`. nora's publish route needs no real token; cargo asks
+/// for one, so a placeholder is passed.
+fn bootstrap_zos_publish_crate(
+    dir: &Path,
+    version: &str,
+    nora_base: &str,
+    skip_publish: bool,
+    as_json: bool,
+) -> Result<Value, String> {
+    let name = "zos-cli";
+    let base = nora_base.trim_end_matches('/');
+    let index_url = format!("{base}/cargo/index/{}", nora_index_path(name));
+    let download_url = format!("{base}/cargo/api/v1/crates/{name}/{version}/download");
+    let existing = bootstrap_zos_crate_cksum(base, name, version);
+    if skip_publish {
+        return Ok(json!({
+            "name": name,
+            "version": version,
+            "status": if existing.is_some() { "present" } else { "not published" },
+            "cksum": existing,
+            "index": index_url,
+            "download": download_url,
+        }));
+    }
+    let status = if existing.is_some() {
+        "unchanged"
+    } else {
+        let out = std::process::Command::new("cargo")
+            .args(["publish", "--registry", "nora", "--no-verify", "--allow-dirty"])
+            .current_dir(dir)
+            .env(
+                "CARGO_REGISTRIES_NORA_INDEX",
+                format!("sparse+{base}/cargo/index/"),
+            )
+            .env("CARGO_REGISTRIES_NORA_TOKEN", "anonymous")
+            .output()
+            .map_err(|e| format!("cargo publish {name} {version}: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "cargo publish {name} {version}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        "published"
+    };
+    let cksum = bootstrap_zos_crate_cksum(base, name, version)
+        .ok_or_else(|| format!("nora cargo index has no {name} {version} after publish"))?;
+    let (code, bytes) = curl_get_bytes(&download_url)?;
+    if code != 200 {
+        return Err(format!("nora crate download {name} {version}: HTTP {code}"));
+    }
+    let got = sha256_hex(&bytes);
+    if got != cksum {
+        return Err(format!(
+            "nora crate {name} {version}: download sha256 {got} != index cksum {cksum}"
+        ));
+    }
+    if !as_json {
+        println!("{status}  cargo {name} {version}  cksum {cksum}  {download_url}");
+    }
+    Ok(json!({
+        "name": name,
+        "version": version,
+        "status": status,
+        "cksum": cksum,
+        "bytes": bytes.len(),
+        "index": index_url,
+        "download": download_url,
+    }))
+}
+
 /// `zos bootstrap zos` — the CLI publishes itself: source tarball of HEAD, the
-/// running binary, and their manifest go to nora raw and IPFS, the Cloudflare
-/// Worker assets are staged, and every URL and staged file is verified. The
-/// Worker deploy runs only with `--deploy`.
+/// running binary, and their manifest go to nora raw and IPFS, and the crate to
+/// nora's cargo registry; the Cloudflare Worker assets are staged, and every URL
+/// and staged file is verified. The Worker deploy runs only with `--deploy`.
 fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
     let dir = bootstrap_zos_dir(opt(rest, "--dir"));
     if !dir.join("Cargo.toml").is_file() {
@@ -14531,6 +14631,21 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
             }
         }
     }
+    let mut cargo_info = Value::Null;
+    match bootstrap_zos_publish_crate(&dir, &version, &nora_base, skip_publish, as_json) {
+        Ok(info) => {
+            if info.get("status").and_then(Value::as_str) == Some("not published") {
+                errors.push(format!(
+                    "nora cargo index has no zos-cli {version}: {}",
+                    info.get("index").and_then(Value::as_str).unwrap_or("")
+                ));
+            } else {
+                checked += 1;
+            }
+            cargo_info = info;
+        }
+        Err(err) => errors.push(err),
+    }
     let mut deployed = false;
     if deploy {
         if skip_publish {
@@ -14561,6 +14676,7 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
                 "assets": assets.display().to_string(),
                 "deployed": deployed,
                 "published": !skip_publish,
+                "cargo": cargo_info,
                 "files": all_entries,
                 "checked": checked,
                 "errors": errors,
@@ -14589,6 +14705,12 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
                 e.get("name").and_then(Value::as_str).unwrap_or("-"),
                 e.get("cid").and_then(Value::as_str).unwrap_or("-"),
                 e.get("nora_local").and_then(Value::as_str).unwrap_or("-")
+            );
+        }
+        if let Some(cksum) = cargo_info.get("cksum").and_then(Value::as_str) {
+            println!(
+                "  cargo: zos-cli {version} {} cksum {cksum}",
+                cargo_info.get("status").and_then(Value::as_str).unwrap_or("-")
             );
         }
         for e in &errors {

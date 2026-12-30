@@ -27,4 +27,4 @@ libloading = "0.8"
 # this host (the same path dependency ~/projects/fast/declare uses). terrars
 # authors and serializes the chroot stack in src/chroot_stack.rs; there is no
 # terraform binary and no shell wrapper in this path.
-terrars = { path = "/mnt/data1/time-2026/02-february/27/terrars" }
+terrars = { version = "0.1.13", path = "/mnt/data1/time-2026/02-february/27/terrars" }
