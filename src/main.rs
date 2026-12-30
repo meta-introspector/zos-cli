@@ -17848,7 +17848,10 @@ fn cmd_archive_jobs(rest: &[String], as_json: bool) -> Result<(), String> {
         println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "relay": relay, "room": room, "cursor": answer.get("cursor"), "jobs": list})).unwrap());
     } else {
         for job in &list {
-            println!("{:?} {} {}", job.get("status"), job.get("id").and_then(Value::as_str).unwrap_or(""), job.get("request").and_then(|r| r.get("item")).and_then(Value::as_str).unwrap_or(""));
+            let status = job.get("status").and_then(Value::as_str).unwrap_or("unknown");
+            let id = job.get("id").and_then(Value::as_str).unwrap_or("");
+            let item = job.get("request").and_then(|r| r.get("item")).and_then(Value::as_str).unwrap_or("");
+            println!("{status:8} {id} {item}");
         }
         if list.is_empty() {
             println!("no archive.org jobs on {room}");
