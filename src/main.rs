@@ -1841,6 +1841,21 @@ fn cmd_task_new(
     area: Option<&str>,
     depends_on: Option<&str>,
 ) -> Result<(), String> {
+    let dir = write_task(name, description, priority, area, depends_on)?;
+    println!("{}", dir.display());
+    Ok(())
+}
+
+/// The same creation, returning where it landed. Callers that batch — an
+/// escalation writes one task per finding — want the directory without the
+/// printed line a human reading `zos task new` expects.
+fn write_task(
+    name: &str,
+    description: &str,
+    priority: Option<&str>,
+    area: Option<&str>,
+    depends_on: Option<&str>,
+) -> Result<PathBuf, String> {
     if name.is_empty() || name.contains('/') || name.starts_with('.') {
         return Err(format!("'{name}' is not a task id"));
     }
@@ -1880,8 +1895,7 @@ fn cmd_task_new(
         text = set_header_field(&text, "Depends on", depends_on);
     }
     std::fs::write(&system_md, text).map_err(|e| format!("{}: {e}", system_md.display()))?;
-    println!("{}", dir.display());
-    Ok(())
+    Ok(dir)
 }
 
 /// The task-runner binary that owns task scaffolding and scheduling. Prefer
@@ -6875,6 +6889,983 @@ fn cmd_git_search(query: &str, limit: Option<&str>, content: bool, as_json: bool
 /// here at all", which is the question a git grep actually starts with.
 fn cmd_git_index(as_json: bool) -> Result<(), String> {
     print_answer(as_json, &public_http("GET", "/api/git-index", None)?)
+}
+
+// ── zos git status: branches, worktrees, changes and publish state ─────────
+//
+// One read over every git root this host indexes. For each root: the current
+// branch and head, every local and remote branch with ahead/behind, every
+// worktree, the uncommitted changes, and where the head is published: on a
+// git remote, in the nora cargo index, in the ipfs-public store or in the
+// microsite queue. Nothing here writes or pushes.
+
+fn git_cmd(root: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-c", "safe.directory=*", "-C", root])
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn git_roots_add(
+    roots: &mut Vec<(String, String)>,
+    seen: &mut std::collections::HashSet<String>,
+    id: String,
+    root: String,
+) {
+    if !root.is_empty() && seen.insert(root.clone()) {
+        roots.push((id, root));
+    }
+}
+
+fn git_status_roots(explicit: Option<&str>) -> Vec<(String, String)> {
+    let mut roots: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(root) = explicit {
+        let id = Path::new(root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(root)
+            .to_string();
+        git_roots_add(&mut roots, &mut seen, id, root.to_string());
+        return roots;
+    }
+    // Same ids as `zos git index` and `zos recent commits`.
+    if let Ok(text) = public_http("GET", "/api/git-index", None) {
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if let Some(mounts) = value.get("mounts").and_then(Value::as_array) {
+                for mount in mounts {
+                    let root = mount.get("root").and_then(Value::as_str).unwrap_or("");
+                    let id = mount.get("id").and_then(Value::as_str).unwrap_or("");
+                    if !root.is_empty() && !id.is_empty() {
+                        git_roots_add(&mut roots, &mut seen, id.to_string(), root.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
+        let cfg = std::env::var("ZOS_SEARCH_CONFIG")
+            .unwrap_or_else(|_| "/mnt/data3/pastebin-spool-v2/search-config.json".to_string());
+        if let Ok(text) = std::fs::read_to_string(&cfg) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                if let Some(gits) = value.get("git").and_then(Value::as_array) {
+                    for item in gits {
+                        let root = item.as_str().unwrap_or("");
+                        if root.is_empty() {
+                            continue;
+                        }
+                        let id = Path::new(root)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(root)
+                            .to_string();
+                        git_roots_add(&mut roots, &mut seen, id, root.to_string());
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+/// `[ahead 1, behind 2]`, `[gone]` or empty -> (ahead, behind, gone).
+fn git_parse_track(track: &str) -> (u64, u64, bool) {
+    if track.contains("gone") {
+        return (0, 0, true);
+    }
+    let mut ahead = 0;
+    let mut behind = 0;
+    for part in track.trim_matches(['[', ']']).split(',') {
+        let words: Vec<&str> = part.split_whitespace().collect();
+        if words.len() == 2 {
+            match words[0] {
+                "ahead" => ahead = words[1].parse().unwrap_or(0),
+                "behind" => behind = words[1].parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    (ahead, behind, false)
+}
+
+fn git_parse_branches(text: &str, current: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut cols = line.splitn(5, '\t');
+        let full = cols.next().unwrap_or("");
+        let head = cols.next().unwrap_or("");
+        let upstream = cols.next().unwrap_or("");
+        let track = cols.next().unwrap_or("");
+        let date = cols.next().unwrap_or("");
+        let (kind, name) = if let Some(name) = full.strip_prefix("refs/heads/") {
+            ("local", name)
+        } else if let Some(name) = full.strip_prefix("refs/remotes/") {
+            if name.ends_with("/HEAD") {
+                continue;
+            }
+            ("remote", name)
+        } else {
+            continue;
+        };
+        let (ahead, behind, gone) = git_parse_track(track);
+        out.push(json!({
+            "name": name,
+            "kind": kind,
+            "head": head,
+            "current": kind == "local" && name == current,
+            "upstream": upstream,
+            "ahead": ahead,
+            "behind": behind,
+            "gone": gone,
+            "date": date,
+        }));
+    }
+    out
+}
+
+fn git_parse_worktrees(text: &str) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut cur: Option<serde_json::Map<String, Value>> = None;
+    let flush = |cur: &mut Option<serde_json::Map<String, Value>>, out: &mut Vec<Value>| {
+        if let Some(map) = cur.take() {
+            out.push(Value::Object(map));
+        }
+    };
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            flush(&mut cur, &mut out);
+            continue;
+        }
+        let (key, val) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "worktree" => {
+                flush(&mut cur, &mut out);
+                let mut map = serde_json::Map::new();
+                map.insert("path".into(), json!(val));
+                cur = Some(map);
+            }
+            "HEAD" => {
+                if let Some(map) = cur.as_mut() {
+                    map.insert("head".into(), json!(val.chars().take(7).collect::<String>()));
+                }
+            }
+            "branch" => {
+                if let Some(map) = cur.as_mut() {
+                    map.insert(
+                        "branch".into(),
+                        json!(val.trim_start_matches("refs/heads/")),
+                    );
+                }
+            }
+            "detached" | "bare" | "locked" | "prunable" => {
+                if let Some(map) = cur.as_mut() {
+                    map.insert(key.into(), json!(true));
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+fn git_parse_changes(text: &str, limit: usize) -> Value {
+    let mut staged = 0u64;
+    let mut unstaged = 0u64;
+    let mut untracked = 0u64;
+    let mut conflicted = 0u64;
+    let mut total = 0u64;
+    let mut files: Vec<Value> = Vec::new();
+    for line in text.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let xy = &line[..2];
+        let path = &line[3..];
+        total += 1;
+        if xy == "??" {
+            untracked += 1;
+        } else if xy == "DD" || xy == "AA" || xy.contains('U') {
+            conflicted += 1;
+        } else {
+            if !xy.starts_with(' ') {
+                staged += 1;
+            }
+            if !xy.ends_with(' ') {
+                unstaged += 1;
+            }
+        }
+        if (files.len() as usize) < limit {
+            files.push(json!({"state": xy, "path": path}));
+        }
+    }
+    json!({
+        "total": total,
+        "staged": staged,
+        "unstaged": unstaged,
+        "untracked": untracked,
+        "conflicted": conflicted,
+        "files": files,
+    })
+}
+
+struct GitIpfsIndex {
+    /// cid, bytes, file_id, coll, published_at
+    entries: Vec<(String, u64, String, String, String)>,
+    manifest: std::collections::HashSet<String>,
+}
+
+fn git_ipfs_index() -> GitIpfsIndex {
+    let dir = std::env::var("ZOS_IPFS_PUBLIC_DIR")
+        .unwrap_or_else(|_| "/mnt/data3/kant/ipfs-public".to_string());
+    let mut entries = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(format!("{dir}/public.tsv")) {
+        for line in text.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 8 {
+                continue;
+            }
+            entries.push((
+                cols[0].to_string(),
+                cols[1].parse().unwrap_or(0),
+                cols[3].to_string(),
+                cols[4].to_string(),
+                cols[7].to_string(),
+            ));
+        }
+    }
+    let mut manifest = std::collections::HashSet::new();
+    if let Ok(text) = std::fs::read_to_string(format!("{dir}/cf/assets/manifest.json")) {
+        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+            if let Some(map) = value.as_object() {
+                for key in map.keys() {
+                    manifest.insert(key.clone());
+                }
+            }
+        }
+    }
+    GitIpfsIndex { entries, manifest }
+}
+
+fn git_ipfs_state(id: &str, index: &GitIpfsIndex) -> Value {
+    let mut matched: Vec<&(String, u64, String, String, String)> = index
+        .entries
+        .iter()
+        .filter(|(_, _, _, coll, _)| {
+            coll == id || coll.starts_with(&format!("{id}-")) || coll.starts_with(&format!("{id}/"))
+        })
+        .collect();
+    matched.sort_by(|a, b| b.4.cmp(&a.4));
+    let live = matched
+        .iter()
+        .filter(|(cid, _, _, _, _)| index.manifest.contains(cid))
+        .count();
+    let cids: Vec<Value> = matched
+        .iter()
+        .take(3)
+        .map(|(cid, bytes, file_id, coll, at)| {
+            json!({
+                "cid": cid,
+                "bytes": bytes,
+                "file_id": file_id,
+                "coll": coll,
+                "published_at": at,
+                "live": index.manifest.contains(cid),
+            })
+        })
+        .collect();
+    json!({
+        "entries": matched.len(),
+        "live": live,
+        "cids": cids,
+    })
+}
+
+fn toml_string_value(line: &str, key: &str) -> Option<String> {
+    let rest = line.strip_prefix(key)?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn cargo_package_name_version(text: &str) -> Option<(String, String)> {
+    let mut section = "";
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            section = line;
+            continue;
+        }
+        if section != "[package]" || line.starts_with('#') {
+            continue;
+        }
+        if let Some(v) = toml_string_value(line, "name") {
+            name = Some(v);
+        } else if let Some(v) = toml_string_value(line, "version") {
+            version = Some(v);
+        }
+    }
+    Some((name?, version?))
+}
+
+fn git_http_short(url: &str) -> Option<String> {
+    let out = std::process::Command::new("curl")
+        .args(["-sS", "--max-time", "5", url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Crate names in `[workspace] members = [...]`, quoted on one or more lines.
+fn cargo_workspace_members(text: &str) -> Vec<String> {
+    let mut section = "";
+    let mut in_members = false;
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            section = line;
+            in_members = false;
+            continue;
+        }
+        if section != "[workspace]" {
+            continue;
+        }
+        let start = if in_members {
+            line.to_string()
+        } else {
+            let Some(rest) = line.strip_prefix("members") else {
+                continue;
+            };
+            let Some(rest) = rest.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            in_members = true;
+            rest.trim().to_string()
+        };
+        for part in start.split(',') {
+            let part = part.trim();
+            if let Some(s) = part.strip_prefix('"') {
+                if let Some(end) = s.find('"') {
+                    out.push(s[..end].to_string());
+                }
+            }
+        }
+        if start.contains(']') {
+            in_members = false;
+        }
+    }
+    out
+}
+
+fn git_nora_crate_state(name: &str, local_version: &str) -> Value {
+    let lower = name.to_ascii_lowercase();
+    let mut published_version: Option<String> = None;
+    let mut index_ok = false;
+    if lower.len() >= 4 {
+        let base = std::env::var("ZOS_NORA_URL").unwrap_or_else(|_| DEFAULT_NORA.to_string());
+        let url = format!(
+            "{}/cargo/index/{}/{}/{}",
+            base.trim_end_matches('/'),
+            &lower[..2],
+            &lower[2..4],
+            lower
+        );
+        if let Some(body) = git_http_short(&url) {
+            for line in body.lines() {
+                if let Ok(value) = serde_json::from_str::<Value>(line) {
+                    if let Some(vers) = value.get("vers").and_then(Value::as_str) {
+                        published_version = Some(vers.to_string());
+                        index_ok = true;
+                    }
+                }
+            }
+        }
+    }
+    let published = published_version
+        .as_deref()
+        .map(|v| v == local_version)
+        .unwrap_or(false);
+    json!({
+        "crate": name,
+        "local_version": local_version,
+        "published_version": published_version,
+        "published": published,
+        "index_ok": index_ok,
+    })
+}
+
+/// Root package plus every workspace member crate, each checked against nora.
+/// `published` is true only when every crate found is at its local version.
+fn git_nora_state(root: &str) -> Value {
+    let Ok(text) = std::fs::read_to_string(Path::new(root).join("Cargo.toml")) else {
+        return Value::Null;
+    };
+    let mut crates: Vec<Value> = Vec::new();
+    if let Some((name, version)) = cargo_package_name_version(&text) {
+        crates.push(git_nora_crate_state(&name, &version));
+    }
+    for member in cargo_workspace_members(&text) {
+        let path = Path::new(root).join(&member).join("Cargo.toml");
+        if let Ok(mtext) = std::fs::read_to_string(path) {
+            if let Some((name, version)) = cargo_package_name_version(&mtext) {
+                crates.push(git_nora_crate_state(&name, &version));
+            }
+        }
+    }
+    let Some(first) = crates.first().cloned() else {
+        return Value::Null;
+    };
+    let all_published = crates
+        .iter()
+        .all(|c| c.get("published").and_then(Value::as_bool) == Some(true));
+    json!({
+        "crate": first.get("crate").cloned().unwrap_or(Value::Null),
+        "local_version": first.get("local_version").cloned().unwrap_or(Value::Null),
+        "published_version": first.get("published_version").cloned().unwrap_or(Value::Null),
+        "published": all_published,
+        "index_ok": first.get("index_ok").cloned().unwrap_or(Value::Null),
+        "crates": crates,
+    })
+}
+
+fn git_repo_status(
+    id: &str,
+    root: &str,
+    limit: usize,
+    worktree_changes: bool,
+    ipfs: &GitIpfsIndex,
+    sites: &[Value],
+) -> Value {
+    if !Path::new(root).is_dir() {
+        return json!({"id": id, "root": root, "missing": true, "no_repo": false});
+    }
+    if git_cmd(root, &["rev-parse", "--git-dir"]).is_none() {
+        return json!({"id": id, "root": root, "missing": false, "no_repo": true});
+    }
+    let branch = git_cmd(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let head = git_cmd(root, &["rev-parse", "--short", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let detached = branch.is_empty() && !head.is_empty();
+    let refs = git_cmd(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)\t%(objectname:short)\t%(upstream:short)\t%(upstream:track)\t%(committerdate:short)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .unwrap_or_default();
+    let mut branches = git_parse_branches(&refs, &branch);
+    // A local branch is published when it has no commit that is absent from
+    // every remote-tracking branch.
+    let mut branches_pushed = 0usize;
+    for b in branches.iter_mut() {
+        if b.get("kind").and_then(Value::as_str) != Some("local") {
+            continue;
+        }
+        let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+        let pushed = git_cmd(
+            root,
+            &["rev-list", "--count", &format!("refs/heads/{name}"), "--not", "--remotes"],
+        )
+        .map(|t| t.trim() == "0")
+        .unwrap_or(false);
+        if pushed {
+            branches_pushed += 1;
+        }
+        if let Some(map) = b.as_object_mut() {
+            map.insert("pushed".into(), json!(pushed));
+        }
+    }
+    let local_branches = branches
+        .iter()
+        .filter(|b| b.get("kind").and_then(Value::as_str) == Some("local"))
+        .count();
+    let remote_branches = branches.len() - local_branches;
+    let mut worktrees = git_cmd(root, &["worktree", "list", "--porcelain"])
+        .map(|t| git_parse_worktrees(&t))
+        .unwrap_or_default();
+    // `git status` per worktree is slow on large repos; only run it on request.
+    let mut worktrees_dirty = 0usize;
+    if worktree_changes {
+        for w in worktrees.iter_mut() {
+            let path = w.get("path").and_then(Value::as_str).unwrap_or("").to_string();
+            let bare = w.get("bare").and_then(Value::as_bool).unwrap_or(false);
+            if bare || !Path::new(&path).is_dir() {
+                continue;
+            }
+            let changes = git_cmd(&path, &["status", "--porcelain=v1"])
+                .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0);
+            if changes > 0 {
+                worktrees_dirty += 1;
+            }
+            if let Some(map) = w.as_object_mut() {
+                map.insert("changes".into(), json!(changes));
+            }
+        }
+    }
+    let changes = git_cmd(root, &["status", "--porcelain=v1"])
+        .map(|t| git_parse_changes(&t, limit))
+        .unwrap_or_else(|| json!({"total": 0, "staged": 0, "unstaged": 0, "untracked": 0, "conflicted": 0, "files": []}));
+    let mut remotes: Vec<Value> = Vec::new();
+    let mut seen_remotes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(text) = git_cmd(root, &["remote", "-v"]) {
+        for line in text.lines() {
+            let mut cols = line.split_whitespace();
+            let (Some(name), Some(url), Some(kind)) = (cols.next(), cols.next(), cols.next()) else {
+                continue;
+            };
+            if kind == "(fetch)" && seen_remotes.insert(name.to_string()) {
+                remotes.push(json!({"name": name, "url": url}));
+            }
+        }
+    }
+    let pushed_to: Vec<String> = git_cmd(
+        root,
+        &["for-each-ref", "--contains", "HEAD", "--format=%(refname:short)", "refs/remotes"],
+    )
+    .map(|t| {
+        t.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.ends_with("/HEAD"))
+            .map(String::from)
+            .collect()
+    })
+    .unwrap_or_default();
+    let current = branches
+        .iter()
+        .find(|b| b.get("current").and_then(Value::as_bool) == Some(true));
+    let upstream = current
+        .and_then(|b| b.get("upstream"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let ahead = current.and_then(|b| b.get("ahead")).and_then(Value::as_u64).unwrap_or(0);
+    let behind = current.and_then(|b| b.get("behind")).and_then(Value::as_u64).unwrap_or(0);
+    let gone = current.and_then(|b| b.get("gone")).and_then(Value::as_bool).unwrap_or(false);
+    let matched_sites: Vec<Value> = sites
+        .iter()
+        .filter(|s| {
+            let slug = s.get("slug").and_then(Value::as_str).unwrap_or("");
+            !slug.is_empty() && slug.contains(id)
+        })
+        .map(|s| {
+            json!({
+                "slug": s.get("slug").cloned().unwrap_or(Value::Null),
+                "ok": s.get("ok").cloned().unwrap_or(Value::Null),
+                "cf_url": s.get("cf_url").cloned().unwrap_or(Value::Null),
+                "time": s.get("time").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    json!({
+        "id": id,
+        "root": root,
+        "missing": false,
+        "branch": if branch.is_empty() { Value::Null } else { json!(branch) },
+        "head": if head.is_empty() { Value::Null } else { json!(head) },
+        "detached": detached,
+        "changes": changes,
+        "branches": branches,
+        "branch_counts": {
+            "local": local_branches,
+            "remote": remote_branches,
+            "pushed": branches_pushed,
+            "unpushed": local_branches - branches_pushed,
+        },
+        "worktrees": worktrees,
+        "worktrees_dirty": if worktree_changes { json!(worktrees_dirty) } else { Value::Null },
+        "remotes": remotes,
+        "published": {
+            "git": {
+                "pushed": !pushed_to.is_empty(),
+                "pushed_to": pushed_to,
+                "upstream": if upstream.is_empty() { Value::Null } else { json!(upstream) },
+                "ahead": ahead,
+                "behind": behind,
+                "gone": gone,
+                "branches_pushed": branches_pushed,
+                "branches_unpushed": local_branches - branches_pushed,
+            },
+            "nora": git_nora_state(root),
+            "ipfs": git_ipfs_state(id, ipfs),
+            "sites": matched_sites,
+        }
+    })
+}
+
+fn cmd_git_status(rest: &[String], root_arg: Option<&str>, as_json: bool) -> Result<(), String> {
+    let limit = opt(rest, "--limit")
+        .map(|v| {
+            v.parse::<usize>()
+                .map_err(|_| format!("zos git status --limit {v}: not a number"))
+        })
+        .transpose()?
+        .unwrap_or(20)
+        .max(1);
+    let roots = git_status_roots(root_arg);
+    if roots.is_empty() {
+        return Err("zos git status: no git roots found (pastebin /api/git-index and search-config.json are empty)".to_string());
+    }
+    let worktree_changes = flag(rest, "--worktree-changes");
+    let ipfs = git_ipfs_index();
+    let sites = recent_sites(10_000, None).unwrap_or_default();
+    let mut items: Vec<Value> = roots
+        .iter()
+        .map(|(id, root)| git_repo_status(id, root, limit, worktree_changes, &ipfs, &sites))
+        .collect();
+    items.sort_by(|a, b| {
+        a.get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
+    });
+    let missing = items
+        .iter()
+        .filter(|i| i.get("missing").and_then(Value::as_bool) == Some(true))
+        .count();
+    let no_repo = items
+        .iter()
+        .filter(|i| i.get("no_repo").and_then(Value::as_bool) == Some(true))
+        .count();
+    let dirty = items
+        .iter()
+        .filter(|i| {
+            i.pointer("/changes/total")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+        })
+        .count();
+    let detached = items
+        .iter()
+        .filter(|i| i.get("detached").and_then(Value::as_bool) == Some(true))
+        .count();
+    let unpushed = items
+        .iter()
+        .filter(|i| {
+            !i.get("missing").and_then(Value::as_bool).unwrap_or(false)
+                && !i.get("no_repo").and_then(Value::as_bool).unwrap_or(false)
+                && i.get("head").map(|h| !h.is_null()).unwrap_or(false)
+                && i.pointer("/published/git/pushed")
+                    .and_then(Value::as_bool)
+                    != Some(true)
+        })
+        .count();
+    let ahead: u64 = items
+        .iter()
+        .map(|i| i.pointer("/published/git/ahead").and_then(Value::as_u64).unwrap_or(0))
+        .sum();
+    let worktrees: usize = items
+        .iter()
+        .map(|i| i.get("worktrees").and_then(Value::as_array).map_or(0, |w| w.len()))
+        .sum();
+    let worktrees_dirty: usize = items
+        .iter()
+        .map(|i| i.get("worktrees_dirty").and_then(Value::as_u64).unwrap_or(0) as usize)
+        .sum();
+    let worktrees_dirty_json = if worktree_changes {
+        json!(worktrees_dirty)
+    } else {
+        Value::Null
+    };
+    let branches = items
+        .iter()
+        .map(|i| i.get("branches").and_then(Value::as_array).map_or(0, |b| b.len()))
+        .sum::<usize>();
+    let branches_pushed: u64 = items
+        .iter()
+        .map(|i| i.pointer("/branch_counts/pushed").and_then(Value::as_u64).unwrap_or(0))
+        .sum();
+    let branches_unpushed: u64 = items
+        .iter()
+        .map(|i| i.pointer("/branch_counts/unpushed").and_then(Value::as_u64).unwrap_or(0))
+        .sum();
+    let nora_published = items
+        .iter()
+        .filter(|i| {
+            i.pointer("/published/nora/published")
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
+        .count();
+    let ipfs_repos = items
+        .iter()
+        .filter(|i| {
+            i.pointer("/published/ipfs/entries")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                > 0
+        })
+        .count();
+    let site_repos = items
+        .iter()
+        .filter(|i| {
+            i.pointer("/published/sites")
+                .and_then(Value::as_array)
+                .map_or(false, |s| !s.is_empty())
+        })
+        .count();
+    let summary = json!({
+        "repos": items.len(),
+        "missing": missing,
+        "no_repo": no_repo,
+        "dirty": dirty,
+        "detached": detached,
+        "unpushed": unpushed,
+        "ahead": ahead,
+        "branches": branches,
+        "branches_pushed": branches_pushed,
+        "branches_unpushed": branches_unpushed,
+        "worktrees": worktrees,
+        "worktrees_dirty": worktrees_dirty_json,
+        "nora_published": nora_published,
+        "ipfs_repos": ipfs_repos,
+        "ipfs_manifest_cids": ipfs.manifest.len(),
+        "site_repos": site_repos,
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"summary": summary, "items": items}))
+                .map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    let dirty_text = if worktree_changes {
+        format!(" ({} with changes)", worktrees_dirty)
+    } else {
+        String::new()
+    };
+    println!(
+        "zos git status: {} repos, {} with changes, {} detached, {} not on a remote, {} branches ({} pushed, {} unpushed), {} worktrees{}; published: git {} pushed, nora {}, ipfs {}, sites {}",
+        items.len() - no_repo,
+        dirty,
+        detached,
+        unpushed,
+        branches,
+        branches_pushed,
+        branches_unpushed,
+        worktrees,
+        dirty_text,
+        items.len() - no_repo - missing - unpushed,
+        nora_published,
+        ipfs_repos,
+        site_repos,
+    );
+    for item in &items {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let root = item.get("root").and_then(Value::as_str).unwrap_or("");
+        if item.get("missing").and_then(Value::as_bool) == Some(true) {
+            println!("  {id}  {root}  MISSING");
+            continue;
+        }
+        if item.get("no_repo").and_then(Value::as_bool) == Some(true) {
+            println!("  {id}  {root}  (not a git repo)");
+            continue;
+        }
+        let branch = item
+            .get("branch")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "(detached)".to_string());
+        let head = item.get("head").and_then(Value::as_str).unwrap_or("-");
+        let total_changes = item
+            .pointer("/changes/total")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let pushed_to: Vec<&str> = item
+            .pointer("/published/git/pushed_to")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let git_state = if pushed_to.is_empty() {
+            "NOT PUSHED".to_string()
+        } else {
+            format!("pushed {}", pushed_to.join(","))
+        };
+        let nora_state = match item.pointer("/published/nora") {
+            Some(n) if !n.is_null() => {
+                let krate = n.get("crate").and_then(Value::as_str).unwrap_or("");
+                let local = n.get("local_version").and_then(Value::as_str).unwrap_or("");
+                let index = n.get("published_version").and_then(Value::as_str).unwrap_or("none");
+                let mark = if n.get("published").and_then(Value::as_bool) == Some(true) {
+                    " = "
+                } else {
+                    " != "
+                };
+                format!("nora {krate} {local}{mark}index {index}")
+            }
+            _ => "nora -".to_string(),
+        };
+        let ipfs_entries = item
+            .pointer("/published/ipfs/entries")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let ipfs_live = item
+            .pointer("/published/ipfs/live")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let sites_text = item
+            .pointer("/published/sites")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|s| {
+                        let slug = s.get("slug").and_then(Value::as_str).unwrap_or("");
+                        let ok = if s.get("ok").and_then(Value::as_bool) == Some(true) {
+                            "ok"
+                        } else {
+                            "FAIL"
+                        };
+                        format!("{slug} {ok}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_string());
+        println!("  {id}  {root}");
+        println!("    head {branch}@{head}  changes {total_changes}  git {git_state}");
+        println!("    {nora_state}  ipfs {ipfs_entries} entries ({ipfs_live} in manifest)  sites {sites_text}");
+        let changes_text = item
+            .pointer("/changes/files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|f| {
+                        format!(
+                            "{} {}",
+                            f.get("state").and_then(Value::as_str).unwrap_or(""),
+                            f.get("path").and_then(Value::as_str).unwrap_or("")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        if !changes_text.is_empty() {
+            let more = if (item
+                .pointer("/changes/files")
+                .and_then(Value::as_array)
+                .map_or(0, |a| a.len())
+                as u64)
+                < total_changes
+            {
+                " ..."
+            } else {
+                ""
+            };
+            println!("    changes: {changes_text}{more}");
+        }
+        let branch_names: Vec<String> = item
+            .get("branches")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|b| b.get("kind").and_then(Value::as_str) == Some("local"))
+                    .map(|b| {
+                        let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+                        let current = if b.get("current").and_then(Value::as_bool) == Some(true) {
+                            "*"
+                        } else {
+                            ""
+                        };
+                        let ahead = b.get("ahead").and_then(Value::as_u64).unwrap_or(0);
+                        let behind = b.get("behind").and_then(Value::as_u64).unwrap_or(0);
+                        let head = b.get("head").and_then(Value::as_str).unwrap_or("");
+                        let mut s = format!("{name}{current}@{head}");
+                        if ahead > 0 {
+                            s.push_str(&format!(" +{ahead}"));
+                        }
+                        if behind > 0 {
+                            s.push_str(&format!(" -{behind}"));
+                        }
+                        if b.get("gone").and_then(Value::as_bool) == Some(true) {
+                            s.push_str(" gone");
+                        }
+                        if b.get("pushed").and_then(Value::as_bool) == Some(false) {
+                            s.push_str(" unpushed");
+                        }
+                        s
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let remote_names: Vec<String> = item
+            .get("branches")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|b| b.get("kind").and_then(Value::as_str) == Some("remote"))
+                    .map(|b| b.get("name").and_then(Value::as_str).unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let wt: Vec<String> = item
+            .get("worktrees")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|w| {
+                        let path = w.get("path").and_then(Value::as_str).unwrap_or("");
+                        let branch = w
+                            .get("branch")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| "detached".to_string());
+                        let changes = w.get("changes").and_then(Value::as_u64).unwrap_or(0);
+                        if changes > 0 {
+                            format!("{path} [{branch} {changes} changes]")
+                        } else {
+                            format!("{path} [{branch}]")
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        println!(
+            "    branches: {} local ({}){} ; {} remote{}",
+            branch_names.len(),
+            branch_names.join(", "),
+            if remote_names.len() > 4 {
+                ", ..."
+            } else {
+                ""
+            },
+            remote_names.len(),
+            if remote_names.len() <= 4 && !remote_names.is_empty() {
+                format!(" ({})", remote_names.join(", "))
+            } else {
+                String::new()
+            }
+        );
+        println!("    worktrees: {} ({})", wt.len(), wt.join(", "));
+    }
+    Ok(())
 }
 
 // ── vendormod: the collected rust modules, found and onboarded by zos ─────
@@ -13100,10 +14091,530 @@ fn cmd_bootstrap_doctor(repo: &Path, as_json: bool) -> Result<(), String> {
     }
 }
 
+fn bootstrap_zos_dir(explicit: Option<&str>) -> PathBuf {
+    if let Some(path) = explicit {
+        return PathBuf::from(path);
+    }
+    if let Ok(path) = std::env::var("ZOS_CLI_DIR") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Ok(text) = std::fs::read_to_string(cwd.join("Cargo.toml")) {
+            if text.lines().any(|l| l.trim().replace(' ', "") == "name=\"zos-cli\"") {
+                return cwd;
+            }
+        }
+    }
+    home_dir().join("projects/zos-cli")
+}
+
+fn publish_curl_with_header(
+    url: &str,
+    method: &str,
+    data: &[u8],
+    header: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "300",
+            "-w",
+            "\n%{http_code}",
+            "-X",
+            method,
+            "-H",
+            "Content-Type: application/octet-stream",
+            "-H",
+            header,
+            "--data-binary",
+            "@-",
+        ])
+        .arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(data);
+    }
+    let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{method} {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let mut body = out.stdout;
+    let pos = body
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .ok_or_else(|| format!("{method} {url}: no HTTP status"))?;
+    let status: u16 = String::from_utf8_lossy(&body[pos + 1..])
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    body.truncate(pos);
+    Ok((status, body))
+}
+
+/// Raw-block fallback: PUT the block and pin it on the pastebin IPFS node.
+fn bootstrap_pastebin_block(api: &str, data: &[u8]) -> Result<String, String> {
+    if data.len() > 16 * 1024 * 1024 {
+        return Err(format!(
+            "file is {} bytes: too big for the pastebin raw-block fallback",
+            data.len()
+        ));
+    }
+    let cid = archive_raw_cid(data)?;
+    let token = match std::env::var("IPFS_WRITE_TOKEN") {
+        Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
+        _ => {
+            let registry = std::env::var("KANT_SOPS_REGISTRY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| {
+                    PathBuf::from("/mnt/data1/kant/pastebin/.sops/registry.sops.yaml")
+                });
+            let age_key = std::env::var("SOPS_AGE_KEY_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| home_dir().join(".config/sops/age/keys.txt"));
+            sops_extract_expr(&registry, "[\"IPFS_WRITE_TOKEN\"]", &age_key)?
+        }
+    };
+    let api = api.trim_end_matches('/');
+    let header = format!("x-ipfs-token: {token}");
+    let (status, body) =
+        publish_curl_with_header(&format!("{api}/api/ipfs/block/{cid}"), "PUT", data, &header)?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "pastebin ipfs block {cid}: HTTP {status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        ));
+    }
+    let (status, body) =
+        publish_curl_with_header(&format!("{api}/api/ipfs/pin/{cid}"), "POST", b"", &header)?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "pastebin ipfs pin {cid}: HTTP {status}: {}",
+            String::from_utf8_lossy(&body).trim()
+        ));
+    }
+    Ok(cid)
+}
+
+/// PUT one file to nora raw (replace when bytes differ), add it to IPFS (with
+/// the pastebin raw-block fallback), and return the manifest entry.
+fn bootstrap_zos_publish_file(
+    path: &Path,
+    role: &str,
+    mime: &str,
+    version: &str,
+    nora_base: &str,
+    nora_public: &str,
+    ipfs_url: &str,
+    pastebin_api: &str,
+    as_json: bool,
+) -> Result<Value, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let digest = sha256_hex(&data);
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("{}: no file name", path.display()))?;
+    let key = format!("zos-cli/{version}/{name}");
+    let url = format!("{}/raw/{}", nora_base.trim_end_matches('/'), key);
+    let (status, _) = curl_send_bytes(&url, "PUT", &data)?;
+    let mut action = "created";
+    if status == 409 {
+        let (get_status, old) = curl_get_bytes(&url)?;
+        if get_status == 200 && sha256_hex(&old) == digest {
+            action = "unchanged";
+        } else {
+            let (del_status, _) = curl_send_bytes(&url, "DELETE", b"")?;
+            if !(200..300).contains(&del_status) {
+                return Err(format!("nora {key}: DELETE returned HTTP {del_status}"));
+            }
+            let (put_status, _) = curl_send_bytes(&url, "PUT", &data)?;
+            if !(200..300).contains(&put_status) {
+                return Err(format!("nora {key}: replace PUT returned HTTP {put_status}"));
+            }
+            action = "replaced";
+        }
+    } else if !(200..300).contains(&status) {
+        return Err(format!("nora {key}: PUT returned HTTP {status}"));
+    }
+    if !as_json {
+        println!("{action}  {key}  {} bytes  sha256 {digest}", data.len());
+    }
+    let mut cid: Option<String> = None;
+    let add_url = format!("{}/api/ipfs/add", ipfs_url.trim_end_matches('/'));
+    if let Ok((st, body)) = curl_send_bytes(&add_url, "POST", &data) {
+        if (200..300).contains(&st) {
+            if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                cid = value
+                    .get("cid")
+                    .or_else(|| value.get("Cid"))
+                    .or_else(|| value.get("Hash"))
+                    .and_then(Value::as_str)
+                    .map(String::from);
+            }
+        }
+    }
+    let cid = match cid {
+        Some(cid) => cid,
+        None => bootstrap_pastebin_block(pastebin_api, &data)?,
+    };
+    if !as_json {
+        println!("published {name}: cid {cid}  nora {key}");
+    }
+    Ok(json!({
+        "name": name,
+        "role": role,
+        "bytes": data.len(),
+        "sha256": digest,
+        "type": mime,
+        "cid": cid,
+        "nora": format!("{}/raw/{}", nora_public.trim_end_matches('/'), key),
+        "nora_local": url,
+    }))
+}
+
+fn bootstrap_zos_page(artifacts: &Value) -> String {
+    let version = artifacts.get("version").and_then(Value::as_str).unwrap_or("");
+    let commit = artifacts.get("commit").and_then(Value::as_str).unwrap_or("");
+    let published = artifacts.get("published").and_then(Value::as_str).unwrap_or("");
+    let repo = artifacts.get("repo").and_then(Value::as_str).unwrap_or("");
+    let files = artifacts
+        .get("files")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut rows = String::new();
+    for f in &files {
+        let name = f.get("name").and_then(Value::as_str).unwrap_or("");
+        let role = f.get("role").and_then(Value::as_str).unwrap_or("");
+        let bytes = f.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let sha = f.get("sha256").and_then(Value::as_str).unwrap_or("");
+        let cid = f.get("cid").and_then(Value::as_str).unwrap_or("");
+        let nora = f.get("nora").and_then(Value::as_str).unwrap_or("");
+        rows.push_str(&format!(
+            "<tr><td><code>{name}</code></td><td>{role}</td><td>{bytes}</td><td><code title=\"{sha}\">{}</code></td><td><a href=\"{nora}\">nora</a> · <a href=\"/ipfs/{cid}\">cloudflare ipfs</a></td></tr>\n",
+            &sha[..16.min(sha.len())]
+        ));
+    }
+    let first_bin = files
+        .iter()
+        .find(|f| f.get("role").and_then(Value::as_str) == Some("binary"))
+        .and_then(|f| f.get("cid"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>zos-cli — source and binaries</title></head><body>\n<h1>zos-cli — source and binaries</h1>\n<p>Version {version} · commit <code>{}</code> · published {published}</p>\n<p>Source repository: <a href=\"{repo}\">{repo}</a><br>\nArtifact manifest: <a href=\"/artifacts.json\">/artifacts.json</a> · CID list: <a href=\"/api/list\">/api/list</a></p>\n<table><thead><tr><th>file</th><th>role</th><th>bytes</th><th>sha256</th><th>mirrors</th></tr></thead><tbody>\n{rows}</tbody></table>\n<h2>Install the binary</h2>\n<pre>curl -fL https://zos-cli.jmikedupont2.workers.dev/ipfs/{first_bin} -o zos\nchmod +x zos\nsha256sum zos</pre>\n</body></html>\n",
+        &commit[..12.min(commit.len())]
+    )
+}
+
+/// `zos bootstrap zos` — the CLI publishes itself: source tarball of HEAD, the
+/// running binary, and their manifest go to nora raw and IPFS, the Cloudflare
+/// Worker assets are staged, and every URL and staged file is verified. The
+/// Worker deploy runs only with `--deploy`.
+fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
+    let dir = bootstrap_zos_dir(opt(rest, "--dir"));
+    if !dir.join("Cargo.toml").is_file() {
+        return Err(format!("zos bootstrap zos: no Cargo.toml in {}", dir.display()));
+    }
+    let binary = match opt(rest, "--binary") {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_exe().map_err(|e| format!("current exe: {e}"))?,
+    };
+    if !binary.is_file() {
+        return Err(format!("zos bootstrap zos: binary not found: {}", binary.display()));
+    }
+    let version = opt(rest, "--version")
+        .map(str::to_string)
+        .unwrap_or_else(|| publish_version(&dir));
+    let root = dir.display().to_string();
+    let commit = git_cmd(&root, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let commit_date = git_cmd(&root, &["show", "-s", "--format=%cI", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let dirty = git_cmd(&root, &["status", "--porcelain"])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let skip_publish = flag(rest, "--skip-publish");
+    let deploy = flag(rest, "--deploy");
+    let nora_base = std::env::var("NORA_URL").unwrap_or_else(|_| DEFAULT_NORA.to_string());
+    let nora_public = std::env::var("NORA_PUBLIC")
+        .unwrap_or_else(|_| "https://solana.solfunmeme.com/nora".to_string());
+    let ipfs_url = std::env::var("IPFS_URL").unwrap_or_else(|_| "http://127.0.0.1:8094".to_string());
+    let pastebin_api = std::env::var("PASTEBIN_IPFS_API")
+        .unwrap_or_else(|_| "http://127.0.0.1:8090".to_string());
+
+    let build = dir.join("build");
+    std::fs::create_dir_all(&build).map_err(|e| format!("{}: {e}", build.display()))?;
+    let source_path = build.join(format!("zos-cli-{version}-src.tar.gz"));
+    publish_source_tarball(&dir, &source_path)?;
+    let bin_out = build.join(format!("zos-{version}-x86_64-linux"));
+    std::fs::copy(&binary, &bin_out)
+        .map_err(|e| format!("copy {}: {e}", binary.display()))?;
+
+    let mut files: Vec<Value> = Vec::new();
+    for (path, role, mime) in [
+        (&source_path, "source", "application/gzip"),
+        (&bin_out, "binary", "application/octet-stream"),
+    ] {
+        let entry = if skip_publish {
+            let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let key = format!("zos-cli/{version}/{name}");
+            json!({
+                "name": name,
+                "role": role,
+                "bytes": data.len(),
+                "sha256": sha256_hex(&data),
+                "type": mime,
+                "cid": archive_raw_cid(&data)?,
+                "nora": format!("{}/raw/{}", nora_public.trim_end_matches('/'), key),
+                "nora_local": format!("{}/raw/{}", nora_base.trim_end_matches('/'), key),
+            })
+        } else {
+            bootstrap_zos_publish_file(
+                path,
+                role,
+                mime,
+                &version,
+                &nora_base,
+                &nora_public,
+                &ipfs_url,
+                &pastebin_api,
+                as_json,
+            )?
+        };
+        files.push(entry);
+    }
+
+    let artifacts = json!({
+        "name": "zos-cli",
+        "version": version,
+        "repo": "https://github.com/meta-introspector/zos-cli",
+        "commit": commit,
+        "built_with": "nix build .#zos-cli",
+        "published": commit_date,
+        "files": files,
+    });
+    let manifest_path = build.join(format!("zos-cli-{version}-manifest.json"));
+    std::fs::write(
+        &manifest_path,
+        format!("{}\n", serde_json::to_string_pretty(&artifacts).unwrap()),
+    )
+    .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let manifest_entry = if skip_publish {
+        let data = std::fs::read(&manifest_path).map_err(|e| format!("{}", e))?;
+        let name = manifest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let key = format!("zos-cli/{version}/{name}");
+        json!({
+            "name": name,
+            "role": "manifest",
+            "bytes": data.len(),
+            "sha256": sha256_hex(&data),
+            "type": "application/json",
+            "cid": archive_raw_cid(&data)?,
+            "nora": format!("{}/raw/{}", nora_public.trim_end_matches('/'), key),
+            "nora_local": format!("{}/raw/{}", nora_base.trim_end_matches('/'), key),
+        })
+    } else {
+        bootstrap_zos_publish_file(
+            &manifest_path,
+            "manifest",
+            "application/json",
+            &version,
+            &nora_base,
+            &nora_public,
+            &ipfs_url,
+            &pastebin_api,
+            as_json,
+        )?
+    };
+    let mut all_entries = files.clone();
+    all_entries.push(manifest_entry);
+
+    let cf = dir.join("cloudflare");
+    let assets = cf.join("assets");
+    if assets.exists() {
+        std::fs::remove_dir_all(&assets).map_err(|e| format!("{}: {e}", assets.display()))?;
+    }
+    std::fs::create_dir_all(assets.join("files"))
+        .map_err(|e| format!("{}: {e}", assets.display()))?;
+    let static_dir = cf.join("static");
+    if static_dir.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&static_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let _ = std::fs::copy(&p, assets.join(entry.file_name()));
+                }
+            }
+        }
+    }
+    let mut cid_map = serde_json::Map::new();
+    for e in &all_entries {
+        let name = e.get("name").and_then(Value::as_str).unwrap_or("");
+        let cid = e.get("cid").and_then(Value::as_str).unwrap_or("");
+        if let Err(err) = std::fs::copy(build.join(name), assets.join("files").join(cid)) {
+            return Err(format!("stage {name}: {err}"));
+        }
+        cid_map.insert(
+            cid.to_string(),
+            json!({
+                "name": name,
+                "role": e.get("role").cloned().unwrap_or(Value::Null),
+                "bytes": e.get("bytes").cloned().unwrap_or(Value::Null),
+                "sha256": e.get("sha256").cloned().unwrap_or(Value::Null),
+                "type": e.get("type").cloned().unwrap_or(Value::Null),
+            }),
+        );
+    }
+    std::fs::write(
+        assets.join("manifest.json"),
+        format!("{}\n", serde_json::to_string_pretty(&Value::Object(cid_map)).unwrap()),
+    )
+    .map_err(|e| format!("manifest.json: {e}"))?;
+    std::fs::write(
+        assets.join("artifacts.json"),
+        format!("{}\n", serde_json::to_string_pretty(&artifacts).unwrap()),
+    )
+    .map_err(|e| format!("artifacts.json: {e}"))?;
+    std::fs::write(assets.join("index.html"), bootstrap_zos_page(&artifacts))
+        .map_err(|e| format!("index.html: {e}"))?;
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+    for e in &all_entries {
+        let name = e.get("name").and_then(Value::as_str).unwrap_or("-");
+        let cid = e.get("cid").and_then(Value::as_str).unwrap_or("");
+        let want_sha = e.get("sha256").and_then(Value::as_str).unwrap_or("");
+        let want_bytes = e.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        match std::fs::read(assets.join("files").join(cid)) {
+            Ok(bytes) if bytes.len() as u64 == want_bytes && sha256_hex(&bytes) == want_sha => {
+                checked += 1;
+            }
+            Ok(bytes) => errors.push(format!(
+                "staged {name}: bytes {}/{} sha256 {}/{}",
+                bytes.len(),
+                want_bytes,
+                &sha256_hex(&bytes)[..12],
+                &want_sha[..12.min(want_sha.len())]
+            )),
+            Err(err) => errors.push(format!("staged {name}: {err}")),
+        }
+        if !skip_publish {
+            let nora_url = e.get("nora_local").and_then(Value::as_str).unwrap_or("");
+            match curl_get_bytes(nora_url) {
+                Ok((200, bytes)) if sha256_hex(&bytes) == want_sha => checked += 1,
+                Ok((code, _)) => errors.push(format!("nora {nora_url}: HTTP {code}")),
+                Err(err) => errors.push(err),
+            }
+        }
+    }
+    let mut deployed = false;
+    if deploy {
+        if skip_publish {
+            return Err("zos bootstrap zos: --deploy needs publishing (drop --skip-publish)".to_string());
+        }
+        cmd_publish_worker(&dir)?;
+        deployed = true;
+        if let Err(err) = cmd_publish_verify(
+            "https://zos-cli.jmikedupont2.workers.dev",
+            Some(&manifest_path),
+            as_json,
+        ) {
+            errors.push(err);
+        } else {
+            checked += 1;
+        }
+    }
+    let ok = errors.is_empty();
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "version": version,
+                "commit": commit,
+                "dirty": dirty,
+                "binary": binary.display().to_string(),
+                "manifest": manifest_path.display().to_string(),
+                "assets": assets.display().to_string(),
+                "deployed": deployed,
+                "published": !skip_publish,
+                "files": all_entries,
+                "checked": checked,
+                "errors": errors,
+                "ok": ok,
+            }))
+            .unwrap()
+        );
+    } else {
+        println!(
+            "zos bootstrap zos: v{version} {} {}{} -> {}",
+            &commit[..12.min(commit.len())],
+            binary.display(),
+            if dirty { " (dirty tree)" } else { "" },
+            if skip_publish {
+                "staged only".to_string()
+            } else if deployed {
+                "published and deployed".to_string()
+            } else {
+                "published, Worker not deployed".to_string()
+            }
+        );
+        println!("  assets: {}", assets.display());
+        for e in &all_entries {
+            println!(
+                "  {}: cid {} nora {}",
+                e.get("name").and_then(Value::as_str).unwrap_or("-"),
+                e.get("cid").and_then(Value::as_str).unwrap_or("-"),
+                e.get("nora_local").and_then(Value::as_str).unwrap_or("-")
+            );
+        }
+        for e in &errors {
+            println!("FAIL {e}");
+        }
+        if ok {
+            println!("ok  {checked} check(s) passed");
+        }
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("zos bootstrap zos: {} check(s) failed", errors.len()))
+    }
+}
+
 fn cmd_bootstrap(rest: &[String], as_json: bool) -> Result<(), String> {
-    const HELP: &str = "zos bootstrap <status|phase1|phase2|phase3|all|doctor> [--dir DIR] [--iso PATH] [--out-root DIR] [--skip-publish] [--json]\n\n  zos bootstrap status [--dir DIR] [--json]\n                                     show phase state, ISO, ELF/wasm and IPFS artifact counts\n  zos bootstrap phase1 [--dir DIR] [--out-root DIR]\n                                     host Nix build: ISO, chroot, wasm, ELF plugins\n  zos bootstrap phase2 [--dir DIR] [--iso ISO] [--out-root DIR]\n                                     rebuild the flake inside the ISO chroot\n  zos bootstrap phase3 [--dir DIR] [--iso ISO] [--skip-publish] [--out-root DIR]\n                                     publish source/artifacts to IPFS + Nora, rebuild from published source\n  zos bootstrap all [--dir DIR] [--out-root DIR] [--skip-publish]\n                                     run phase1, then phase2, then phase3\n  zos bootstrap doctor [--dir DIR] [--json]\n                                     check repo scripts, tools and phase-1 ISO\n\n  The repo defaults to $ZOS_FREEBUFF2_DIR, else ~/projects/freebuff2.";
+    const HELP: &str = "zos bootstrap <status|phase1|phase2|phase3|all|doctor|zos> [--dir DIR] [--iso PATH] [--out-root DIR] [--skip-publish] [--json]\n\n  zos bootstrap zos [--dir DIR] [--binary PATH] [--version V] [--skip-publish] [--deploy] [--json]\n                                     zos publishes itself: source tarball of HEAD, the running\n                                     binary and their manifest to nora raw + IPFS; stage the\n                                     Cloudflare Worker assets; verify every URL and file\n                                     (--deploy also deploys the Worker)\n  zos bootstrap status [--dir DIR] [--json]\n                                     show phase state, ISO, ELF/wasm and IPFS artifact counts\n  zos bootstrap phase1 [--dir DIR] [--out-root DIR]\n                                     host Nix build: ISO, chroot, wasm, ELF plugins\n  zos bootstrap phase2 [--dir DIR] [--iso ISO] [--out-root DIR]\n                                     rebuild the flake inside the ISO chroot\n  zos bootstrap phase3 [--dir DIR] [--iso ISO] [--skip-publish] [--out-root DIR]\n                                     publish source/artifacts to IPFS + Nora, rebuild from published source\n  zos bootstrap all [--dir DIR] [--out-root DIR] [--skip-publish]\n                                     run phase1, then phase2, then phase3\n  zos bootstrap doctor [--dir DIR] [--json]\n                                     check repo scripts, tools and phase-1 ISO\n\n  The repo defaults to $ZOS_FREEBUFF2_DIR, else ~/projects/freebuff2.";
     if flag(rest, "--help") || flag(rest, "-h") {
         return Err(HELP.to_string());
+    }
+    let value_flags = ["--dir", "--iso", "--out-root", "--binary", "--version"];
+    let words = positional_args(rest, &value_flags);
+    let sub = words.first().map(String::as_str).unwrap_or("status");
+    if sub == "zos" {
+        return cmd_bootstrap_zos(rest, as_json);
     }
     let value_flags = ["--dir", "--iso", "--out-root"];
     let words = positional_args(rest, &value_flags);
@@ -13160,18 +14671,11 @@ fn cmd_publish_build(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_publish_source(
-    dir: &Path,
-    version: &str,
-    out: Option<&str>,
-    as_json: bool,
-) -> Result<(), String> {
+/// Write the deterministic source tarball of git HEAD to `dest` and return
+/// its gzip bytes.
+fn publish_source_tarball(dir: &Path, dest: &Path) -> Result<Vec<u8>, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let dest = match out {
-        Some(path) => PathBuf::from(path),
-        None => dir.join("build").join(format!("zos-cli-{version}-src.tar.gz")),
-    };
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
@@ -13203,14 +14707,28 @@ fn cmd_publish_source(
             String::from_utf8_lossy(&gz.stderr).trim()
         ));
     }
-    std::fs::write(&dest, &gz.stdout).map_err(|e| format!("{}: {e}", dest.display()))?;
-    let digest = sha256_hex(&gz.stdout);
+    std::fs::write(dest, &gz.stdout).map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(gz.stdout)
+}
+
+fn cmd_publish_source(
+    dir: &Path,
+    version: &str,
+    out: Option<&str>,
+    as_json: bool,
+) -> Result<(), String> {
+    let dest = match out {
+        Some(path) => PathBuf::from(path),
+        None => dir.join("build").join(format!("zos-cli-{version}-src.tar.gz")),
+    };
+    let bytes = publish_source_tarball(dir, &dest)?;
+    let digest = sha256_hex(&bytes);
     if as_json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "file": dest.display().to_string(),
-                "bytes": gz.stdout.len(),
+                "bytes": bytes.len(),
                 "sha256": digest,
             }))
             .unwrap()
@@ -13219,7 +14737,7 @@ fn cmd_publish_source(
         println!(
             "{}  {} bytes  sha256 {}",
             dest.display(),
-            gz.stdout.len(),
+            bytes.len(),
             digest
         );
     }
@@ -14436,39 +15954,11 @@ fn cmd_recover(rest: &[String], as_json: bool) -> Result<(), String> {
     let (mut failed, looping, mut leaks) = recover_report(only);
 
     // Disk pressure: only the mounts a tile writes to are interesting.
-    let mut disk = Vec::new();
-    let mut disk_issues = Vec::new();
-    if let Ok(rows) = read_df(&[]) {
-        for entry in rows
-            .iter()
-            .filter(|entry| entry.mount == "/" || entry.mount.starts_with("/mnt/data"))
-        {
-            let warn = entry.use_percent >= 95;
-            if warn {
-                disk_issues.push(entry.mount.clone());
-            }
-            disk.push(json!({
-                "mount": entry.mount,
-                "use_percent": entry.use_percent,
-                "avail_bytes": entry.avail_bytes,
-                "warn": warn,
-            }));
-        }
-    }
+    let (disk, disk_issues) = disk_snapshot();
 
     // The local pastebin berths answer on known ports; a dead one is a dead
     // backend behind nginx, not an nginx fault.
-    let mut services = Vec::new();
-    for (unit, port, route) in SWITCH_BERTHS {
-        let ms = tcp_probe(*port);
-        services.push(json!({
-            "unit": unit,
-            "port": port,
-            "route": route,
-            "up": ms.is_some(),
-            "ms": ms,
-        }));
-    }
+    let services = service_snapshot();
     let down: Vec<String> = services
         .iter()
         .filter(|s| s["up"].as_bool() != Some(true))
@@ -14518,6 +16008,19 @@ fn cmd_recover(rest: &[String], as_json: bool) -> Result<(), String> {
         .filter(|action| action["ok"].as_bool() != Some(true))
         .count();
     let clean = failed.is_empty() && leaks.is_empty() && disk_issues.is_empty() && down.is_empty();
+
+    // `--tasks` files what the report just found: the same escalation
+    // `zos escalate` performs, on the state this run leaves behind.
+    let tasks = if flag(rest, "--tasks") {
+        let prefix = opt(rest, "--prefix").unwrap_or("escalate");
+        Some(escalate_findings(
+            &recover_findings(only, prefix),
+            true,
+        ))
+    } else {
+        None
+    };
+
     let report = json!({
         "ok": clean && action_failed == 0,
         "applied": apply,
@@ -14528,6 +16031,7 @@ fn cmd_recover(rest: &[String], as_json: bool) -> Result<(), String> {
         "disk_issues": disk_issues,
         "services": services,
         "actions": actions,
+        "tasks": tasks,
     });
 
     if as_json {
@@ -14635,6 +16139,14 @@ fn cmd_recover(rest: &[String], as_json: bool) -> Result<(), String> {
                 );
             }
         }
+        if let Some(tasks) = &tasks {
+            if tasks.is_empty() {
+                println!("tasks                      nothing to file");
+            } else {
+                println!("tasks ({})", tasks.len());
+                print_escalation(tasks);
+            }
+        }
         println!("\n{}", if clean { "clean" } else { "not clean" });
     }
 
@@ -14654,6 +16166,887 @@ fn gib(bytes: u64) -> String {
     }
 }
 
+/// Disk pressure over the mounts a tile writes to: every row, and the mounts
+/// past the warn line.
+fn disk_snapshot() -> (Vec<Value>, Vec<String>) {
+    let mut disk = Vec::new();
+    let mut issues = Vec::new();
+    if let Ok(rows) = read_df(&[]) {
+        for entry in rows
+            .iter()
+            .filter(|entry| entry.mount == "/" || entry.mount.starts_with("/mnt/data"))
+        {
+            let warn = entry.use_percent >= 95;
+            if warn {
+                issues.push(entry.mount.clone());
+            }
+            disk.push(json!({
+                "mount": entry.mount,
+                "use_percent": entry.use_percent,
+                "avail_bytes": entry.avail_bytes,
+                "warn": warn,
+            }));
+        }
+    }
+    (disk, issues)
+}
+
+/// One row per local pastebin berth, probed live.
+fn service_snapshot() -> Vec<Value> {
+    let mut services = Vec::new();
+    for (unit, port, route) in SWITCH_BERTHS {
+        let ms = tcp_probe(*port);
+        services.push(json!({
+            "unit": unit,
+            "port": port,
+            "route": route,
+            "up": ms.is_some(),
+            "ms": ms,
+        }));
+    }
+    services
+}
+
+// ── `zos escalate` — a finding becomes a task ──────────────────────────────
+//
+// `zos recover` reports damage and `zos recent` reports failures, but a report
+// nobody acts on is a log line. `zos escalate` walks those same findings and
+// writes each one into the task store: one task per finding, the evidence in a
+// dated note under NOTES.md. `zos recover --tasks` does the same for the report
+// it has just printed. An id the store already holds is left alone, so both
+// verbs only ever add what is new.
+
+/// One finding worth a task: the id the store will use, the title, the header
+/// fields, where the finding came from and the evidence behind it.
+struct Finding {
+    id: String,
+    title: String,
+    priority: String,
+    area: String,
+    source: String,
+    detail: String,
+}
+
+/// A task id out of free text: lowercase ascii letters and digits separated by
+/// single dashes, never empty and never leading with one.
+fn finding_slug(text: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            dash = false;
+        } else if !out.is_empty() && !dash {
+            out.push('-');
+            dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+/// The mount id for a task: `/` is not a name anything can be filed under.
+fn mount_slug(mount: &str) -> String {
+    if mount == "/" {
+        "root".to_string()
+    } else {
+        finding_slug(mount)
+    }
+}
+
+/// Everything the recover report holds, as findings. The report itself is the
+/// contract for `zos recover --json`; this is the same evidence with the ids
+/// and priorities escalation needs.
+fn recover_findings(only: Option<&[String]>, prefix: &str) -> Vec<Finding> {
+    let (failed, looping, leaks) = recover_report(only);
+    let (disk, disk_issues) = disk_snapshot();
+    let services = service_snapshot();
+    let mut out = Vec::new();
+
+    for unit in failed.iter().chain(looping.iter()) {
+        let name = unit["unit"].as_str().unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let description = unit["description"].as_str().unwrap_or("");
+        out.push(Finding {
+            id: format!("{prefix}-unit-{}", finding_slug(name)),
+            title: format!("systemd unit {name} is not running ({description})"),
+            priority: "P1".to_string(),
+            area: "nix, devops, systems".to_string(),
+            source: "zos recover".to_string(),
+            detail: format!(
+                "`{name}` is {}.\n\n```json\n{}\n```",
+                unit["sub"].as_str().unwrap_or("failed"),
+                serde_json::to_string_pretty(unit).unwrap_or_default()
+            ),
+        });
+    }
+
+    for mount in &disk_issues {
+        let name = mount.as_str();
+        if name.is_empty() {
+            continue;
+        }
+        let row = disk.iter().find(|row| row["mount"].as_str() == Some(name));
+        let percent = row
+            .and_then(|row| row["use_percent"].as_u64())
+            .unwrap_or(0);
+        let free = row
+            .map(|row| gib(row["avail_bytes"].as_u64().unwrap_or(0)))
+            .unwrap_or_default();
+        out.push(Finding {
+            id: format!("{prefix}-disk-{}", mount_slug(name)),
+            title: format!("disk {name} is {percent}% full"),
+            priority: "P0".to_string(),
+            area: "nix, devops, systems".to_string(),
+            source: "zos recover".to_string(),
+            detail: format!("{name} is at {percent}% with {free} free."),
+        });
+    }
+
+    for service in &services {
+        if service["up"].as_bool() == Some(true) {
+            continue;
+        }
+        let unit = service["unit"].as_str().unwrap_or("");
+        if unit.is_empty() {
+            continue;
+        }
+        let port = service["port"].as_u64().unwrap_or(0);
+        out.push(Finding {
+            id: format!("{prefix}-service-{}", finding_slug(unit)),
+            title: format!("pastebin berth {unit} on :{port} is down"),
+            priority: "P1".to_string(),
+            area: "nix, devops, systems".to_string(),
+            source: "zos recover".to_string(),
+            detail: format!(
+                "Nothing answers on {port} for `{}`. The route behind it is dead, not nginx.",
+                service["route"].as_str().unwrap_or("")
+            ),
+        });
+    }
+
+    for leak in &leaks {
+        let mount = leak["mount"].as_str().unwrap_or("");
+        if mount.is_empty() {
+            continue;
+        }
+        out.push(Finding {
+            id: format!("{prefix}-mount-{}", finding_slug(mount)),
+            title: format!("stale chroot mount {mount}"),
+            priority: "P1".to_string(),
+            area: "nix, devops, systems".to_string(),
+            source: "zos recover".to_string(),
+            detail: format!(
+                "Mount `{mount}` is left over: owner {}.",
+                if leak["owner_exists"].as_bool() == Some(true) {
+                    "present"
+                } else {
+                    "GONE"
+                }
+            ),
+        });
+    }
+
+    out
+}
+
+/// The microsite publishes that ended in failure, as findings.
+fn site_findings(prefix: &str) -> Vec<Finding> {
+    let rows = recent_sites(50, None).unwrap_or_default();
+    rows.iter()
+        .filter(|row| row["ok"].as_bool() != Some(true))
+        .filter_map(|row| {
+            let slug = row["slug"].as_str()?;
+            Some(Finding {
+                id: format!("{prefix}-site-{}", finding_slug(slug)),
+                title: format!("microsite {slug} publish failed"),
+                priority: "P2".to_string(),
+                area: "cloudflare, deploy".to_string(),
+                source: "zos recent sites".to_string(),
+                detail: format!(
+                    "Last publish job `{}` finished {} with error: {}.",
+                    row["job"].as_str().unwrap_or(""),
+                    row["time"].as_str().unwrap_or(""),
+                    row["error"].as_str().unwrap_or("no detail")
+                ),
+            })
+        })
+        .collect()
+}
+
+/// Write one finding into the task store. `Ok("exists")` when the id is
+/// already filed — an escalation is safe to re-run — else `Ok("created")`.
+fn escalate_one(finding: &Finding) -> Result<&'static str, String> {
+    let live = live_tasks_dir();
+    if live.join(&finding.id).exists() {
+        return Ok("exists");
+    }
+    write_task(
+        &finding.id,
+        &finding.title,
+        Some(&finding.priority),
+        Some(&finding.area),
+        None,
+    )?;
+    let notes = live.join(&finding.id).join("NOTES.md");
+    let existing = std::fs::read_to_string(&notes)
+        .unwrap_or_else(|_| format!("# notes — {}\n", finding.id));
+    let entry = format!(
+        "\n### {} — {}\n\n{}\n",
+        now_stamp(),
+        finding.source,
+        finding.detail.trim_end()
+    );
+    std::fs::write(&notes, format!("{existing}\n{entry}"))
+        .map_err(|e| format!("{}: {e}", notes.display()))?;
+    Ok("created")
+}
+
+/// Turn findings into task rows. Without `apply` nothing is written and the
+/// rows say what would be.
+fn escalate_findings(findings: &[Finding], apply: bool) -> Vec<Value> {
+    findings
+        .iter()
+        .map(|finding| {
+            let status = if apply {
+                match escalate_one(finding) {
+                    Ok(status) => status.to_string(),
+                    Err(error) => format!("error: {error}"),
+                }
+            } else {
+                "pending".to_string()
+            };
+            json!({
+                "id": finding.id,
+                "title": finding.title,
+                "priority": finding.priority,
+                "area": finding.area,
+                "source": finding.source,
+                "status": status,
+            })
+        })
+        .collect()
+}
+
+fn print_escalation(rows: &[Value]) {
+    let width = rows
+        .iter()
+        .map(|row| row["id"].as_str().unwrap_or("").len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    for row in rows {
+        println!(
+            "  {:<10} {:<width$}  {}",
+            row["status"].as_str().unwrap_or(""),
+            row["id"].as_str().unwrap_or(""),
+            row["title"].as_str().unwrap_or("")
+        );
+    }
+}
+
+/// Findings into tasks, one row each: what was written, what was already
+/// there, and what a dry run would do.
+fn cmd_escalate(rest: &[String], as_json: bool) -> Result<(), String> {
+    let apply = flag(rest, "--apply");
+    let prefix = opt(rest, "--prefix").unwrap_or("escalate");
+    let from = opt(rest, "--from").unwrap_or("recover,sites");
+    let mut findings = Vec::new();
+    for source in from.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match source {
+            "recover" => findings.extend(recover_findings(None, prefix)),
+            "site" | "sites" => findings.extend(site_findings(prefix)),
+            other => {
+                return Err(format!(
+                    "zos escalate --from {other}: use recover, sites or recover,sites"
+                ))
+            }
+        }
+    }
+    // One task per id: the same finding reached from two sources must not be
+    // written twice in one run.
+    let mut seen = std::collections::BTreeSet::new();
+    findings.retain(|finding| seen.insert(finding.id.clone()));
+
+    let rows = escalate_findings(&findings, apply);
+    if as_json {
+        let doc = json!({ "applied": apply, "from": from, "findings": rows });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "zos escalate  ({})",
+        if apply {
+            "applied"
+        } else {
+            "dry run — pass --apply to write the tasks"
+        }
+    );
+    if rows.is_empty() {
+        println!("\nno findings");
+        return Ok(());
+    }
+    println!();
+    print_escalation(&rows);
+    let created = rows
+        .iter()
+        .filter(|row| row["status"].as_str() == Some("created"))
+        .count();
+    let exists = rows
+        .iter()
+        .filter(|row| row["status"].as_str() == Some("exists"))
+        .count();
+    println!(
+        "\n{} finding(s): {created} created, {exists} already filed, {} pending",
+        rows.len(),
+        rows.len().saturating_sub(created + exists)
+    );
+    Ok(())
+}
+
+// ── `zos recent` — the newest things, one place per kind ──────────────────
+//
+// Five sources answer "what happened lately": chat sessions (the manicode
+// chat logs), tasks (the live board), commits (the last commits of every git
+// mount the pastebin indexes), posts (the paste arrival feed) and sites (the
+// microsite publish queue's done jobs). `--limit` applies to each kind,
+// `--since` cuts all of them at one point in time, and no kind means all.
+
+fn recent_days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn recent_civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn recent_now_epoch() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]` with an optional `Z` or `±HH:MM`
+/// offset. A bare date is midnight UTC.
+fn recent_parse_iso(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    let y: i64 = text.get(0..4)?.parse().ok()?;
+    let m: u32 = text.get(5..7)?.parse().ok()?;
+    let d: u32 = text.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let mut epoch = recent_days_from_civil(y, m, d) * 86400;
+    if bytes.len() == 10 {
+        return Some(epoch);
+    }
+    let rest = text.get(11..)?;
+    let (clock, offset) = match rest.find(|c| c == 'Z' || c == 'z' || c == '+' || c == '-') {
+        Some(i) => (&rest[..i], Some(&rest[i..])),
+        None => (rest, None),
+    };
+    let mut parts = clock.split(':');
+    let h: i64 = parts.next()?.parse().ok()?;
+    let min: i64 = parts.next().unwrap_or("0").parse().ok()?;
+    let sec: i64 = parts.next().unwrap_or("0").parse().ok()?;
+    epoch += h * 3600 + min * 60 + sec;
+    if let Some(offset) = offset {
+        let sign = if offset.starts_with('-') { -1 } else { 1 };
+        let body = offset.trim_start_matches(['Z', 'z', '+', '-']);
+        if !body.is_empty() {
+            let mut parts = body.split(':');
+            let oh: i64 = parts.next().unwrap_or("0").parse().ok()?;
+            let om: i64 = parts.next().unwrap_or("0").parse().ok()?;
+            epoch -= sign * (oh * 3600 + om * 60);
+        }
+    }
+    Some(epoch)
+}
+
+/// A paste timestamp `YYYYMMDD_HHMMSS` (UTC).
+fn recent_parse_stamp(text: &str) -> Option<i64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 15 || bytes[8] != b'_' {
+        return None;
+    }
+    let y: i64 = text.get(0..4)?.parse().ok()?;
+    let mo: u32 = text.get(4..6)?.parse().ok()?;
+    let d: u32 = text.get(6..8)?.parse().ok()?;
+    let h: i64 = text.get(9..11)?.parse().ok()?;
+    let mi: i64 = text.get(11..13)?.parse().ok()?;
+    let s: i64 = text.get(13..15)?.parse().ok()?;
+    Some(recent_days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + s)
+}
+
+fn recent_epoch_stamp(epoch: i64) -> String {
+    let days = epoch.div_euclid(86400);
+    let rem = epoch.rem_euclid(86400);
+    let (y, m, d) = recent_civil_from_days(days);
+    format!(
+        "{y:04}{m:02}{d:02}_{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+fn recent_iso_utc(epoch: i64) -> String {
+    let days = epoch.div_euclid(86400);
+    let rem = epoch.rem_euclid(86400);
+    let (y, m, d) = recent_civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// `--since`: `7d`/`24h` relative to now, `YYYY-MM-DD`, `YYYYMMDD_HHMMSS` or
+/// an ISO timestamp. Returns the earliest epoch that counts as recent.
+fn recent_since(text: &str) -> Result<i64, String> {
+    let text = text.trim();
+    if let Some(n) = text.strip_suffix('d').and_then(|n| n.parse::<i64>().ok()) {
+        return Ok(recent_now_epoch() - n * 86400);
+    }
+    if let Some(n) = text.strip_suffix('h').and_then(|n| n.parse::<i64>().ok()) {
+        return Ok(recent_now_epoch() - n * 3600);
+    }
+    recent_parse_stamp(text)
+        .or_else(|| recent_parse_iso(text))
+        .ok_or_else(|| {
+            format!(
+                "zos recent --since {text}: use 7d, 24h, YYYY-MM-DD, YYYYMMDD_HHMMSS or an ISO time"
+            )
+        })
+}
+
+/// Newest chat sessions: the `chat-meta.json` in every manicode project chat.
+fn recent_chats(limit: usize, since: Option<i64>) -> Result<Vec<Value>, String> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/mdupont".to_string());
+    let mut roots = vec![format!("{home}/.config/manicode/projects")];
+    let theseus = format!("/mnt/data3/kant/theseus/root{home}/.config/manicode/projects");
+    if Path::new(&theseus).is_dir() {
+        roots.push(theseus);
+    }
+    let mut rows: Vec<(i64, Value)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let modified = |path: &Path| -> Option<i64> {
+        std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+    };
+    for root in roots {
+        let Ok(projects) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for project in projects.flatten() {
+            let chats = project.path().join("chats");
+            let Ok(sessions) = std::fs::read_dir(&chats) else {
+                continue;
+            };
+            for session in sessions.flatten() {
+                let dir = session.path();
+                let meta_path = dir.join("chat-meta.json");
+                let meta: Value = std::fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .unwrap_or_else(|| json!({}));
+                let epoch = meta
+                    .get("messagesMtimeMs")
+                    .and_then(|v| v.as_f64().or_else(|| v.as_u64().map(|n| n as f64)))
+                    .map(|ms| (ms / 1000.0) as i64)
+                    .or_else(|| modified(&meta_path))
+                    .or_else(|| modified(&dir))
+                    .unwrap_or(0);
+                if let Some(cut) = since {
+                    if epoch < cut {
+                        continue;
+                    }
+                }
+                let project_name = project.file_name().to_str().unwrap_or("").to_string();
+                let session_name = session.file_name().to_str().unwrap_or("").to_string();
+                // The theseus root keeps another view of the same sessions.
+                if !seen.insert(format!("{project_name}/{session_name}")) {
+                    continue;
+                }
+                rows.push((
+                    epoch,
+                    json!({
+                        "kind": "chat",
+                        "time": recent_iso_utc(epoch),
+                        "time_epoch": epoch,
+                        "project": project_name,
+                        "session": session_name,
+                        "dir": dir.display().to_string(),
+                        "first_prompt": meta.get("firstPrompt").and_then(Value::as_str).unwrap_or(""),
+                        "messages": meta.get("messageCount").and_then(Value::as_u64).unwrap_or(0),
+                    }),
+                ));
+            }
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.truncate(limit);
+    Ok(rows.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Newest tasks from the live board (`GET /api/tasks`), newest `opened` first.
+fn recent_tasks(limit: usize, since: Option<i64>) -> Result<Vec<Value>, String> {
+    let text = public_http("GET", "/api/tasks?limit=500", None)?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| format!("/api/tasks: {e}"))?;
+    let mut rows: Vec<(i64, String, Value)> = Vec::new();
+    for task in value
+        .get("tasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let opened = task.get("opened").and_then(Value::as_str).unwrap_or("");
+        let epoch = recent_parse_iso(opened).unwrap_or(0);
+        if let Some(cut) = since {
+            if epoch < cut {
+                continue;
+            }
+        }
+        let slug = task.get("slug").and_then(Value::as_str).unwrap_or("").to_string();
+        rows.push((
+            epoch,
+            slug.clone(),
+            json!({
+                "kind": "task",
+                "time": opened,
+                "time_epoch": epoch,
+                "slug": slug,
+                "title": task.get("title").cloned().unwrap_or(Value::Null),
+                "priority": task.get("priority").cloned().unwrap_or(Value::Null),
+                "status": task.get("status").cloned().unwrap_or(Value::Null),
+                "opened": opened,
+                "file": task.get("file").cloned().unwrap_or(Value::Null),
+            }),
+        ));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    rows.truncate(limit);
+    Ok(rows.into_iter().map(|(_, _, v)| v).collect())
+}
+
+/// Newest commits across every git mount the pastebin indexes: `git log -n
+/// limit` in each `root` from `/api/git-index`, merged by commit time.
+fn recent_commits(limit: usize, since: Option<i64>) -> Result<Vec<Value>, String> {
+    let text = public_http("GET", "/api/git-index", None)?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| format!("/api/git-index: {e}"))?;
+    let mounts = value
+        .get("mounts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let count = limit.to_string();
+    let mut rows: Vec<(i64, Value)> = Vec::new();
+    for mount in &mounts {
+        let root = mount.get("root").and_then(Value::as_str).unwrap_or("");
+        let id = mount.get("id").and_then(Value::as_str).unwrap_or("");
+        if root.is_empty() || !Path::new(root).is_dir() {
+            continue;
+        }
+        let Ok(out) = std::process::Command::new("git")
+            .args([
+                "-C",
+                root,
+                "log",
+                "-n",
+                &count,
+                "--format=%ct%x09%cI%x09%h%x09%s",
+            ])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut cols = line.splitn(4, '\t');
+            let epoch: i64 = cols.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let time = cols.next().unwrap_or("");
+            let hash = cols.next().unwrap_or("");
+            let subject = cols.next().unwrap_or("");
+            if let Some(cut) = since {
+                if epoch < cut {
+                    continue;
+                }
+            }
+            rows.push((
+                epoch,
+                json!({
+                    "kind": "commit",
+                    "time": time,
+                    "time_epoch": epoch,
+                    "mount": id,
+                    "root": root,
+                    "hash": hash,
+                    "subject": subject,
+                }),
+            ));
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.truncate(limit);
+    Ok(rows.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Newest posts from the paste arrival feed (`GET /api/pastes`).
+fn recent_posts(limit: usize, since: Option<i64>) -> Result<Vec<Value>, String> {
+    let mut path = format!("/api/pastes?limit={limit}");
+    if let Some(cut) = since {
+        path.push_str(&format!("&since={}", recent_epoch_stamp(cut)));
+    }
+    let text = public_http("GET", &path, None)?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| format!("/api/pastes: {e}"))?;
+    let mut out = Vec::new();
+    for mut row in value.as_array().cloned().unwrap_or_default() {
+        let stamp = row
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let epoch = recent_parse_stamp(&stamp).unwrap_or(0);
+        if let Some(object) = row.as_object_mut() {
+            object.insert("kind".into(), json!("post"));
+            object.insert("time".into(), json!(stamp));
+            object.insert("time_epoch".into(), json!(epoch));
+        }
+        out.push(row);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Newest sites: the latest done job per slug in the microsite publish queue.
+fn recent_sites(limit: usize, since: Option<i64>) -> Result<Vec<Value>, String> {
+    let dir = std::env::var("ZOS_MICROSITE_QUEUE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/mnt/data3/kant/microsite-publish-queue/done"));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Ok(Vec::new());
+    };
+    let mut latest: BTreeMap<String, (i64, Value)> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let finished = value
+            .get("finished")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let epoch = recent_parse_iso(&finished).unwrap_or(0);
+        let slug = value.get("slug").and_then(Value::as_str).unwrap_or("").to_string();
+        if slug.is_empty() {
+            continue;
+        }
+        let row = json!({
+            "kind": "site",
+            "time": finished,
+            "time_epoch": epoch,
+            "slug": slug,
+            "ok": value.get("ok").cloned().unwrap_or(Value::Bool(false)),
+            "cf_url": value.get("cf_url").cloned().unwrap_or(Value::Null),
+            "version_id": value.get("version_id").cloned().unwrap_or(Value::Null),
+            "error": value.get("error").cloned().unwrap_or(Value::Null),
+            "job": path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+        });
+        match latest.get(&slug) {
+            Some((old, _)) if *old >= epoch => {}
+            _ => {
+                latest.insert(slug, (epoch, row));
+            }
+        }
+    }
+    let mut rows: Vec<(i64, Value)> = latest
+        .into_values()
+        .filter(|(epoch, _)| since.map(|cut| *epoch >= cut).unwrap_or(true))
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.truncate(limit);
+    Ok(rows.into_iter().map(|(_, v)| v).collect())
+}
+
+const RECENT_KINDS: &[&str] = &["chats", "tasks", "commits", "posts", "sites"];
+
+fn cmd_recent(rest: &[String], as_json: bool) -> Result<(), String> {
+    let value_flags = ["--limit", "--since"];
+    let words = positional_args(rest, &value_flags);
+    let kind = match words.first().map(String::as_str).unwrap_or("all") {
+        "" | "all" => "all",
+        "chat" | "chats" => "chats",
+        "task" | "tasks" => "tasks",
+        "commit" | "commits" | "git" => "commits",
+        "post" | "posts" => "posts",
+        "site" | "sites" => "sites",
+        other => {
+            return Err(format!(
+                "zos recent {other}: use chats, tasks, commits, posts, sites or no kind for all"
+            ))
+        }
+    };
+    let limit = opt(rest, "--limit")
+        .map(|v| {
+            v.parse::<usize>()
+                .map_err(|_| format!("zos recent --limit {v}: not a number"))
+        })
+        .transpose()?
+        .unwrap_or(20)
+        .max(1);
+    let since = opt(rest, "--since").map(recent_since).transpose()?;
+    let mut doc = serde_json::Map::new();
+    doc.insert("kind".into(), json!(kind));
+    doc.insert("limit".into(), json!(limit));
+    doc.insert(
+        "since".into(),
+        match since {
+            Some(cut) => json!(recent_iso_utc(cut)),
+            None => Value::Null,
+        },
+    );
+    let kinds: Vec<&str> = if kind == "all" {
+        RECENT_KINDS.to_vec()
+    } else {
+        vec![kind]
+    };
+    let mut plain: Vec<(&str, Vec<Value>, Option<String>)> = Vec::new();
+    for k in &kinds {
+        let result = match *k {
+            "chats" => recent_chats(limit, since),
+            "tasks" => recent_tasks(limit, since),
+            "commits" => recent_commits(limit, since),
+            "posts" => recent_posts(limit, since),
+            "sites" => recent_sites(limit, since),
+            _ => unreachable!(),
+        };
+        match result {
+            Ok(rows) => {
+                doc.insert((*k).to_string(), Value::Array(rows.clone()));
+                plain.push((k, rows, None));
+            }
+            Err(error) => {
+                if kind != "all" {
+                    return Err(error);
+                }
+                doc.insert((*k).to_string(), Value::Null);
+                doc.insert(format!("{k}_error"), json!(error));
+                plain.push((k, Vec::new(), Some(error)));
+            }
+        }
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    for (k, rows, error) in plain {
+        if let Some(error) = error {
+            println!("{k}: error: {error}");
+            continue;
+        }
+        if rows.is_empty() {
+            println!("{k}: none");
+            continue;
+        }
+        println!("{k} ({})", rows.len());
+        for row in &rows {
+            let field = |key: &str| {
+                row.get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let line = match k {
+                "chats" => format!(
+                    "  {}  {}/{}  [{} msgs]  {}",
+                    field("time"),
+                    field("project"),
+                    field("session"),
+                    row.get("messages").and_then(Value::as_u64).unwrap_or(0),
+                    field("first_prompt"),
+                ),
+                "tasks" => format!(
+                    "  {}  {:<12}  {:<28}  {}",
+                    field("time"),
+                    field("status"),
+                    field("slug"),
+                    field("title"),
+                ),
+                "commits" => format!(
+                    "  {}  {}  {:<24}  {}",
+                    field("time"),
+                    field("hash"),
+                    field("mount"),
+                    field("subject"),
+                ),
+                "posts" => format!(
+                    "  {}  {:<12}  {}  {}",
+                    field("timestamp"),
+                    field("author"),
+                    field("title"),
+                    field("id"),
+                ),
+                "sites" => format!(
+                    "  {}  {:<4}  {:<28}  {}",
+                    field("time"),
+                    if row.get("ok").and_then(Value::as_bool) == Some(true) {
+                        "ok"
+                    } else {
+                        "FAIL"
+                    },
+                    field("slug"),
+                    field("cf_url"),
+                ),
+                _ => String::new(),
+            };
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
 fn usage() -> String {
     "\
 zos — the command-line driver for the plugin registry
@@ -14669,11 +17062,22 @@ zos — the command-line driver for the plugin registry
                                      smart diskfree: live filesystems plus the
                                      diskgraph index health, latest snapshot and
                                      biggest directories; --index enqueues a scan
-  zos recover [--apply] [--units U,...] [--json]
+  zos recover [--apply] [--units U,...] [--tasks] [--json]
                                      what a crash left behind: failed and
                                      crash-looping units, stale chroot mounts,
                                      full disks and dead local services; --apply
-                                     restarts the units and drops the mounts
+                                     restarts the units and drops the mounts,
+                                     --tasks files a task per finding it reports
+  zos escalate [--apply] [--from recover,sites] [--prefix P] [--json]
+                                     findings become task entries: the recover
+                                     report and the failed microsite publishes,
+                                     one task each with the evidence as a note;
+                                     --apply writes them, dry run otherwise
+  zos recent [chats|tasks|commits|posts|sites] [--limit N] [--since S]
+             [--json]                newest items per kind (all kinds when no
+                                     kind): chat sessions, live tasks, git
+                                     commits per mount, paste posts, published
+                                     microsites; --since 7d|24h|YYYY-MM-DD
   zos ipfs check <cid> [--url URL] [--json]
                                      fetch /ipfs/<cid> through the ipfs-rust plugin
                                      and report status, bytes and source
@@ -14892,6 +17296,12 @@ zos — the command-line driver for the plugin registry
                                      LIST: paste,doc,git,chat — default all four
   zos git search <query> [--limit N] [--names-only]
   zos git index                      the git mounts this host has indexed
+  zos git status [path] [--limit N] [--worktree-changes] [--json]
+                                     all branches (with pushed state), worktrees,
+                                     uncommitted changes and the publish state of
+                                     each repo and its workspace crates (git
+                                     remote, nora index, ipfs-public, microsites);
+                                     --worktree-changes also checks each worktree
   zos vendormod index|search|status|scan|ingest
                                      the collected rust modules: crate roots from
                                      the collected .rs list, and cargo-vendormod
@@ -14996,6 +17406,10 @@ zos — the command-line driver for the plugin registry
   zos publish all [--dir DIR] [--binary PATH] [--skip-deploy]
                                      run scripts/publish.py end to end
 
+  zos bootstrap zos [--dir DIR] [--binary PATH] [--skip-publish] [--deploy] [--json]
+                                     zos publishes itself: source, running binary and
+                                     manifest to nora raw + IPFS; stage the Worker
+                                     assets; verify every URL and file
   zos bootstrap status [--dir DIR] [--json]
                                      three-phase self-hosting bootstrap state:
                                      phase outputs, ISO, ELF/wasm and next phase
@@ -18321,6 +20735,8 @@ fn main() {
                 )
             }
             "recover" => cmd_recover(rest, as_json),
+            "escalate" => cmd_escalate(rest, as_json),
+            "recent" => cmd_recent(rest, as_json),
             "onboard" => {
                 let value_flags = ["--dry-run", "--no-submodule"];
                 let words = positional_args(rest, &value_flags);
@@ -19015,7 +21431,7 @@ fn main() {
                 let value_flags = ["--limit"];
                 let words = positional_args(rest, &value_flags);
                 let sub = words.first().map(String::as_str).ok_or(
-                    "zos git <search|index> [args]\n\n  zos git search <query> [--limit N] [--names-only] [--json]\n  zos git index [--json]                the mounts this host indexes",
+                    "zos git <search|index|status> [args]\n\n  zos git search <query> [--limit N] [--names-only] [--json]\n  zos git index [--json]                the mounts this host indexes\n  zos git status [path] [--limit N] [--worktree-changes] [--json]\n                                        branches, worktrees, changes and publish state",
                 )?;
                 match sub {
                     "search" => {
@@ -19028,8 +21444,11 @@ fn main() {
                         )
                     }
                     "index" => cmd_git_index(as_json),
+                    "status" | "st" => {
+                        cmd_git_status(rest, words.get(1).map(String::as_str), as_json)
+                    }
                     other => Err(format!(
-                        "unknown 'zos git {other}'\n\n  search, index"
+                        "unknown 'zos git {other}'\n\n  search, index, status"
                     )),
                 }
             }
