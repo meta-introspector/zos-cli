@@ -1809,14 +1809,24 @@ fn cmd_task_show(id: &str) -> Result<(), String> {
 /// tool parses, so a field set after the fact is set in the header, not
 /// appended somewhere a parser will not look.
 fn set_header_field(text: &str, field: &str, value: &str) -> String {
-    let prefix = format!("- **{field}:**");
+    let bold = format!("- **{field}:**");
+    let plain = format!("- {field}:");
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    if let Some(i) = lines.iter().position(|l| l.starts_with(&prefix)) {
-        lines[i] = format!("{prefix} {value}");
-    } else if let Some(i) = lines.iter().position(|l| l.starts_with("- **Name:**")) {
-        lines.insert(i + 1, format!("{prefix} {value}"));
+    // task-runner has emitted both `- Priority: P1` and `- **Priority:** P1`.
+    // The scheduler only reads the bold form, so rewrite either spelling in
+    // place instead of leaving a plain duplicate above it.
+    if let Some(i) = lines
+        .iter()
+        .position(|l| l.starts_with(&bold) || l.starts_with(&plain))
+    {
+        lines[i] = format!("{bold} {value}");
+    } else if let Some(i) = lines
+        .iter()
+        .position(|l| l.starts_with("- **Name:**") || l.starts_with("- Name:"))
+    {
+        lines.insert(i + 1, format!("{bold} {value}"));
     } else {
-        lines.insert(0, format!("{prefix} {value}"));
+        lines.insert(0, format!("{bold} {value}"));
     }
     let mut out = lines.join("\n");
     out.push('\n');
@@ -1843,11 +1853,12 @@ fn cmd_task_new(
     // The directory scaffolding (SYSTEM.md, boot.sh, oneshot.sh, flake.nix,
     // SKILL.md) is task-runner's generator: one implementation, and the one
     // whose header format the scheduler and the summary store both parse.
-    let output = std::process::Command::new("task-runner")
+    let bin = task_runner_bin();
+    let output = std::process::Command::new(&bin)
         .args(["create", name, "-d", description, "--tasks-dir"])
         .arg(&live)
         .output()
-        .map_err(|e| format!("task-runner create: {e}"))?;
+        .map_err(|e| format!("{} create: {e}", bin.display()))?;
     if !output.status.success() {
         return Err(format!(
             "task-runner create failed: {}",
@@ -1871,6 +1882,37 @@ fn cmd_task_new(
     std::fs::write(&system_md, text).map_err(|e| format!("{}: {e}", system_md.display()))?;
     println!("{}", dir.display());
     Ok(())
+}
+
+/// The task-runner binary that owns task scaffolding and scheduling. Prefer
+/// `$ZOS_TASK_RUNNER_BIN`, then `task-runner` on PATH, then the local build
+/// directories this host is known to keep it in. A dangling symlink on PATH
+/// must not make `zos task schedule` fail when a working binary exists.
+fn task_runner_bin() -> PathBuf {
+    if let Ok(explicit) = std::env::var("ZOS_TASK_RUNNER_BIN") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("task-runner");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let candidates = [
+        home_dir().join("src-cache/target-cargo/release/task-runner"),
+        home_dir().join("dotagents/target/release/task-runner"),
+        home_dir().join("projects/task-runner/target/release/task-runner"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("task-runner")
 }
 
 /// Scheduling is one implementation in task-runner; this verb is the single
@@ -1924,7 +1966,8 @@ fn cmd_task_schedule(
     prefix: Option<&str>,
 ) -> Result<(), String> {
     let root = read_tasks_dir();
-    let mut command = std::process::Command::new("task-runner");
+    let bin = task_runner_bin();
+    let mut command = std::process::Command::new(&bin);
     command.arg("schedule").arg("--tasks-dir").arg(&root);
     command
         .arg("--format")
@@ -1940,7 +1983,7 @@ fn cmd_task_schedule(
     }
     let output = command
         .output()
-        .map_err(|e| format!("task-runner schedule: {e}"))?;
+        .map_err(|e| format!("{} schedule: {e}", bin.display()))?;
     if !output.status.success() {
         return Err(format!(
             "task-runner schedule failed: {}",
@@ -17823,6 +17866,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
         println!("{}", usage());
+        return;
+    }
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("zos {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     let command = args[0].as_str();
