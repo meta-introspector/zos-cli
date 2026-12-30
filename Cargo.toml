@@ -6,7 +6,7 @@ members = ["crates/nora-wasm"]
 
 [package]
 name = "zos-cli"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 license = "AGPL-3.0"
 description = "`zos` — the command-line driver for the plugin registry"

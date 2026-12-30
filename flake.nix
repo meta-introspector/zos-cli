@@ -52,7 +52,7 @@
         packages.zos-cli = craneLib.buildPackage (commonArgs // {
           inherit cargoArtifacts;
           pname = "zos-cli";
-          version = "0.2.1";
+          version = "0.2.2";
           cargoExtraArgs = "--locked --bin zos";
           meta = with pkgs.lib; {
             description = "Command-line driver for the ZOS plugin registry";
