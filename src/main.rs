@@ -21069,7 +21069,7 @@ fn main() {
                             name,
                             description,
                             opt(rest, "--priority"),
-                            opt(rest, "--area"),
+                            opt(rest, "--area").or_else(|| opt(rest, "-a")),
                             opt(rest, "--depends-on"),
                         )
                     }
