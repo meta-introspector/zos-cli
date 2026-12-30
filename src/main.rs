@@ -12781,6 +12781,362 @@ fn curl_send_bytes(url: &str, method: &str, data: &[u8]) -> Result<(u16, Vec<u8>
     Ok((status, body))
 }
 
+// ---------------------------------------------------------------------------
+// bootstrap — manage the self-hosting three-phase bootstrap in phases
+// ---------------------------------------------------------------------------
+
+fn bootstrap_repo_dir(explicit: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(dir) = explicit {
+        return Ok(PathBuf::from(dir));
+    }
+    if let Ok(dir) = std::env::var("ZOS_FREEBUFF2_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            return Ok(PathBuf::from(dir));
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let candidate = PathBuf::from(&home).join("projects/freebuff2");
+    if candidate.join("tools/bootstrap-three-phase.sh").is_file() {
+        return Ok(candidate);
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if cwd.join("tools/bootstrap-three-phase.sh").is_file() {
+            return Ok(cwd);
+        }
+    }
+    Ok(candidate)
+}
+
+fn bootstrap_version(repo: &Path) -> String {
+    std::fs::read_to_string(repo.join("Cargo.toml"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let line = line.trim();
+                let rest = line.strip_prefix("version")?.trim_start();
+                let rest = rest.strip_prefix('=')?.trim();
+                let value = rest.trim_matches('"');
+                if value.is_empty() {
+                    None
+                } else {
+                    Some(value.to_string())
+                }
+            })
+        })
+        .unwrap_or_else(|| "0.1.0".to_string())
+}
+
+fn bootstrap_path_count(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().filter(|line| line.contains('=')).count())
+        .unwrap_or(0)
+}
+
+fn bootstrap_line_count(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().filter(|line| !line.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+fn bootstrap_file_count(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().is_file())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn bootstrap_phase_value(out_root: &Path, name: &str) -> Value {
+    let dir = out_root.join(name);
+    let iso = std::fs::read_to_string(dir.join("iso.txt"))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let iso_exists = iso.as_deref().map(|path| Path::new(path).is_file());
+    let paths = bootstrap_path_count(&dir.join("paths.txt"));
+    let elf = bootstrap_file_count(&dir.join("elf"));
+    let wasm = bootstrap_file_count(&dir.join("wasm"));
+    let ipfs_artifacts = bootstrap_line_count(&dir.join("ipfs-artifacts.tsv"));
+    let done = match name {
+        "phase1" => iso_exists.unwrap_or(false),
+        "phase2" | "phase3" => paths > 0 && (elf + wasm) > 0,
+        _ => false,
+    };
+    json!({
+        "started": dir.is_dir(),
+        "done": done,
+        "out": dir,
+        "paths": paths,
+        "elf": elf,
+        "wasm": wasm,
+        "ipfs_artifacts": ipfs_artifacts,
+        "iso": iso,
+        "iso_exists": iso_exists,
+    })
+}
+
+fn bootstrap_published_value(repo: &Path, version: &str) -> Value {
+    let latest = repo.join("publish/latest.json");
+    let text = match std::fs::read_to_string(&latest) {
+        Ok(text) => text,
+        Err(_) => return Value::Null,
+    };
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => return Value::Null,
+    };
+    let mut files = serde_json::Map::new();
+    let wanted = [
+        ("source", format!("freebuff2-{version}.tar.gz")),
+        ("crate", format!("freebuff2-{version}.crate")),
+    ];
+    for (key, name) in wanted {
+        if let Some(entry) = value["files"]
+            .as_array()
+            .and_then(|files| files.iter().find(|f| f["name"].as_str() == Some(name.as_str())))
+        {
+            files.insert(key.to_string(), entry.clone());
+        }
+    }
+    json!({"latest": latest, "files": files})
+}
+
+fn bootstrap_status_value(repo: &Path) -> Value {
+    let version = bootstrap_version(repo);
+    let out_root = repo.join("publish/three-phase");
+    let phase1 = bootstrap_phase_value(&out_root, "phase1");
+    let phase2 = bootstrap_phase_value(&out_root, "phase2");
+    let phase3 = bootstrap_phase_value(&out_root, "phase3");
+    let next = if phase1["done"].as_bool() != Some(true) {
+        "phase1"
+    } else if phase2["done"].as_bool() != Some(true) {
+        "phase2"
+    } else if phase3["done"].as_bool() != Some(true) {
+        "phase3"
+    } else {
+        "complete"
+    };
+    json!({
+        "repo": repo,
+        "version": version,
+        "out_root": out_root,
+        "phases": {
+            "phase1": phase1,
+            "phase2": phase2,
+            "phase3": phase3,
+        },
+        "published": bootstrap_published_value(repo, &version),
+        "next": next,
+    })
+}
+
+fn cmd_bootstrap_status(repo: &Path, as_json: bool) -> Result<(), String> {
+    let value = bootstrap_status_value(repo);
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&value).unwrap());
+        return Ok(());
+    }
+    println!(
+        "repo: {}\nversion: {}\nout: {}",
+        value["repo"].as_str().unwrap_or(""),
+        value["version"].as_str().unwrap_or(""),
+        value["out_root"].as_str().unwrap_or("")
+    );
+    for name in ["phase1", "phase2", "phase3"] {
+        let phase = &value["phases"][name];
+        let state = if phase["done"].as_bool() == Some(true) {
+            "done"
+        } else if phase["started"].as_bool() == Some(true) {
+            "partial"
+        } else {
+            "not started"
+        };
+        let mut line = format!(
+            "{:<7} {:<11} outputs={}",
+            name,
+            state,
+            phase["paths"].as_u64().unwrap_or(0)
+        );
+        if name != "phase1" {
+            line.push_str(&format!(
+                " elf={} wasm={}",
+                phase["elf"].as_u64().unwrap_or(0),
+                phase["wasm"].as_u64().unwrap_or(0)
+            ));
+        }
+        if phase["ipfs_artifacts"].as_u64().unwrap_or(0) > 0 {
+            line.push_str(&format!(
+                " ipfs-artifacts={}",
+                phase["ipfs_artifacts"].as_u64().unwrap_or(0)
+            ));
+        }
+        if let Some(iso) = phase["iso"].as_str() {
+            let exists = phase["iso_exists"].as_bool().unwrap_or(false);
+            line.push_str(&format!(" iso={} ({})", iso, if exists { "ok" } else { "missing" }));
+        }
+        println!("{line}");
+    }
+    if let Some(source) = value["published"]["files"].get("source") {
+        println!(
+            "published source: {} {}",
+            source["cid"].as_str().unwrap_or("?"),
+            source["url"].as_str().unwrap_or("")
+        );
+    }
+    println!("next: {}", value["next"].as_str().unwrap_or(""));
+    Ok(())
+}
+
+fn bootstrap_script(repo: &Path) -> Result<PathBuf, String> {
+    let script = repo.join("tools/bootstrap-three-phase.sh");
+    if !script.is_file() {
+        return Err(format!(
+            "no bootstrap script at {} (set --dir or ZOS_FREEBUFF2_DIR)",
+            script.display()
+        ));
+    }
+    Ok(script)
+}
+
+fn cmd_bootstrap_run(
+    repo: &Path,
+    phase: &str,
+    iso: Option<&str>,
+    out_root: Option<&str>,
+    skip_publish: bool,
+) -> Result<(), String> {
+    let script = bootstrap_script(repo)?;
+    let mut command = std::process::Command::new("bash");
+    command.arg(&script).arg(phase).current_dir(repo);
+    if let Some(iso) = iso {
+        command.env("ISO", iso);
+    }
+    if let Some(out_root) = out_root {
+        command.env("OUT_ROOT", out_root);
+    }
+    if skip_publish {
+        command.env("SKIP_PUBLISH", "1");
+    }
+    let status = command
+        .status()
+        .map_err(|e| format!("bash {}: {e}", script.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "bootstrap {phase} failed (exit {})",
+            status.code().unwrap_or(1)
+        ))
+    }
+}
+
+fn bootstrap_has_command(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                let candidate = dir.join(name);
+                candidate.is_file()
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn cmd_bootstrap_doctor(repo: &Path, as_json: bool) -> Result<(), String> {
+    let script = repo.join("tools/bootstrap-three-phase.sh");
+    let status = bootstrap_status_value(repo);
+    let mut checks: Vec<Value> = Vec::new();
+    let mut add = |name: &str, ok: bool, detail: String| {
+        checks.push(json!({"check": name, "ok": ok, "detail": detail}));
+    };
+    add(
+        "repo",
+        script.is_file(),
+        repo.display().to_string(),
+    );
+    for rel in ["tools/bootstrap-three-phase.sh", "tools/test-iso-chroot-rebuild.sh", "tools/in-distro-build.sh", "tools/publish-public.sh"] {
+        let path = repo.join(rel);
+        add(rel, path.is_file(), path.display().to_string());
+    }
+    for program in ["bash", "nix", "curl", "jq"] {
+        add(
+            program,
+            bootstrap_has_command(program),
+            format!("command on PATH: {program}"),
+        );
+    }
+    let iso = status["phases"]["phase1"]["iso"].as_str().map(str::to_string);
+    if let Some(iso) = iso {
+        add("phase1-iso", Path::new(&iso).is_file(), iso);
+    } else {
+        add("phase1-iso", false, "run `zos bootstrap phase1` first".to_string());
+    }
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|c| c["ok"].as_bool() != Some(true))
+        .filter_map(|c| c["check"].as_str())
+        .collect();
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"checks": checks, "ok": failed.is_empty(), "failed": failed})).unwrap()
+        );
+    } else {
+        for check in &checks {
+            println!(
+                "{:<4} {:<36} {}",
+                if check["ok"].as_bool() == Some(true) { "ok" } else { "FAIL" },
+                check["check"].as_str().unwrap_or(""),
+                check["detail"].as_str().unwrap_or("")
+            );
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("bootstrap doctor: failed checks: {}", failed.join(", ")))
+    }
+}
+
+fn cmd_bootstrap(rest: &[String], as_json: bool) -> Result<(), String> {
+    const HELP: &str = "zos bootstrap <status|phase1|phase2|phase3|all|doctor> [--dir DIR] [--iso PATH] [--out-root DIR] [--skip-publish] [--json]\n\n  zos bootstrap status [--dir DIR] [--json]\n                                     show phase state, ISO, ELF/wasm and IPFS artifact counts\n  zos bootstrap phase1 [--dir DIR] [--out-root DIR]\n                                     host Nix build: ISO, chroot, wasm, ELF plugins\n  zos bootstrap phase2 [--dir DIR] [--iso ISO] [--out-root DIR]\n                                     rebuild the flake inside the ISO chroot\n  zos bootstrap phase3 [--dir DIR] [--iso ISO] [--skip-publish] [--out-root DIR]\n                                     publish source/artifacts to IPFS + Nora, rebuild from published source\n  zos bootstrap all [--dir DIR] [--out-root DIR] [--skip-publish]\n                                     run phase1, then phase2, then phase3\n  zos bootstrap doctor [--dir DIR] [--json]\n                                     check repo scripts, tools and phase-1 ISO\n\n  The repo defaults to $ZOS_FREEBUFF2_DIR, else ~/projects/freebuff2.";
+    if flag(rest, "--help") || flag(rest, "-h") {
+        return Err(HELP.to_string());
+    }
+    let value_flags = ["--dir", "--iso", "--out-root"];
+    let words = positional_args(rest, &value_flags);
+    let sub = words.first().map(String::as_str).unwrap_or("status");
+    let repo = bootstrap_repo_dir(opt(rest, "--dir"))?;
+    let iso = opt(rest, "--iso");
+    let out_root = opt(rest, "--out-root");
+    let skip_publish = flag(rest, "--skip-publish");
+    match sub {
+        "help" | "-h" | "--help" => Err(HELP.to_string()),
+        "status" => cmd_bootstrap_status(&repo, as_json),
+        "doctor" => cmd_bootstrap_doctor(&repo, as_json),
+        "phase1" | "1" => cmd_bootstrap_run(&repo, "phase1", None, out_root, false),
+        "phase2" | "2" => cmd_bootstrap_run(&repo, "phase2", iso, out_root, false),
+        "phase3" | "3" => cmd_bootstrap_run(&repo, "phase3", iso, out_root, skip_publish),
+        "all" => {
+            cmd_bootstrap_run(&repo, "phase1", None, out_root, false)?;
+            cmd_bootstrap_run(&repo, "phase2", iso, out_root, false)?;
+            cmd_bootstrap_run(&repo, "phase3", iso, out_root, skip_publish)
+        }
+        "phase" => {
+            let number = words.get(1).map(String::as_str).unwrap_or("");
+            match number {
+                "1" | "phase1" => cmd_bootstrap_run(&repo, "phase1", None, out_root, false),
+                "2" | "phase2" => cmd_bootstrap_run(&repo, "phase2", iso, out_root, false),
+                "3" | "phase3" => cmd_bootstrap_run(&repo, "phase3", iso, out_root, skip_publish),
+                other => Err(format!("zos bootstrap phase {other}: use 1, 2 or 3\n\n{HELP}")),
+            }
+        }
+        other => Err(format!("zos bootstrap {other}: unknown subcommand\n\n{HELP}")),
+    }
+}
+
 fn cmd_publish_build(dir: &Path) -> Result<(), String> {
     let out = std::process::Command::new("nix")
         .args(["build", ".#zos-cli", "--no-link", "--print-out-paths"])
@@ -14639,6 +14995,24 @@ zos — the command-line driver for the plugin registry
                                      /ipfs/<cid> bytes and sha256, nora URLs
   zos publish all [--dir DIR] [--binary PATH] [--skip-deploy]
                                      run scripts/publish.py end to end
+
+  zos bootstrap status [--dir DIR] [--json]
+                                     three-phase self-hosting bootstrap state:
+                                     phase outputs, ISO, ELF/wasm and next phase
+  zos bootstrap phase1 [--dir DIR] [--out-root DIR]
+                                     host Nix build of ISO, chroot, wasm and ELF
+  zos bootstrap phase2 [--dir DIR] [--iso ISO] [--out-root DIR]
+                                     rebuild the flake inside the ISO chroot
+  zos bootstrap phase3 [--dir DIR] [--iso ISO] [--skip-publish] [--out-root DIR]
+                                     publish source + ELF/wasm to IPFS/Nora, then
+                                     rebuild inside the ISO chroot from the
+                                     published source archive
+  zos bootstrap all [--dir DIR] [--out-root DIR] [--skip-publish]
+                                     run phase1, phase2 and phase3 in order
+  zos bootstrap doctor [--dir DIR] [--json]
+                                     check repo scripts, tools and phase-1 ISO
+                                     (repo defaults to $ZOS_FREEBUFF2_DIR, else
+                                     ~/projects/freebuff2)
 
   zos provision github [--repo OWNER/REPO] [--registry FILE] [--age-key FILE]
                        [--dry-run] [--json]
@@ -18876,6 +19250,7 @@ fn main() {
                     )),
                 }
             }
+            "bootstrap" => cmd_bootstrap(rest, as_json),
             "publish" => {
                 let value_flags = [
                     "--dir",

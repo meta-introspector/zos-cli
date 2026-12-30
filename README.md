@@ -32,6 +32,25 @@ Overrides: `ZOS_DISKGRAPH_BIN`, `ZOS_DISKGRAPH_DATA`, `ZOS_DISKGRAPH_SCOPE`,
 `ZOS_DISKGRAPH_TILE`. Procedure and current state:
 `~/DOCS/2026-12-23-zos-df-smart-diskfree.md`.
 
+## Self-hosting bootstrap phases: `zos bootstrap`
+
+`zos bootstrap` manages the three-phase self-hosting bootstrap of freebuff2
+(host Nix build, rebuild inside the ISO chroot, publish to IPFS/Nora and rebuild
+from the published source):
+
+```text
+zos bootstrap status [--dir DIR] [--json]
+zos bootstrap doctor [--dir DIR] [--json]
+zos bootstrap phase1 [--dir DIR] [--out-root DIR]
+zos bootstrap phase2 [--dir DIR] [--iso ISO] [--out-root DIR]
+zos bootstrap phase3 [--dir DIR] [--iso ISO] [--skip-publish] [--out-root DIR]
+zos bootstrap all [--dir DIR] [--out-root DIR] [--skip-publish]
+```
+
+The repo defaults to `$ZOS_FREEBUFF2_DIR`, else `~/projects/freebuff2`. The
+phases run `tools/bootstrap-three-phase.sh` in that repo and read its outputs
+under `publish/three-phase/`. See `docs/THREE_PHASE_BOOTSTRAP.md` in freebuff2.
+
 ## Build
 
 ```bash
