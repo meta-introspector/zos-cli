@@ -14314,7 +14314,7 @@ fn bootstrap_zos_page(artifacts: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("");
     format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>zos-cli — source and binaries</title></head><body>\n<h1>zos-cli — source and binaries</h1>\n<p>Version {version} · commit <code>{}</code> · published {published}</p>\n<p>Source repository: <a href=\"{repo}\">{repo}</a><br>\nArtifact manifest: <a href=\"/artifacts.json\">/artifacts.json</a> · CID list: <a href=\"/api/list\">/api/list</a></p>\n<table><thead><tr><th>file</th><th>role</th><th>bytes</th><th>sha256</th><th>mirrors</th></tr></thead><tbody>\n{rows}</tbody></table>\n<h2>Install the binary</h2>\n<pre>curl -fL https://zos-cli.jmikedupont2.workers.dev/ipfs/{first_bin} -o zos\nchmod +x zos\nsha256sum zos</pre>\n</body></html>\n",
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>zos-cli — source and binaries</title></head><body>\n<h1>zos-cli — source and binaries</h1>\n<p>Version {version} · commit <code>{}</code> · published {published}</p>\n<p>Source repository: <a href=\"{repo}\">{repo}</a><br>\nArtifact manifest: <a href=\"/artifacts.json\">/artifacts.json</a> · CID list: <a href=\"/api/list\">/api/list</a></p>\n<p>Browser wasm runtime: <a href=\"/demo.html\">NORA wasm demo</a> · <a href=\"/nora.wasm\">/nora.wasm</a> · <a href=\"/nora-wasm.js\">/nora-wasm.js</a></p>\n<table><thead><tr><th>file</th><th>role</th><th>bytes</th><th>sha256</th><th>mirrors</th></tr></thead><tbody>\n{rows}</tbody></table>\n<h2>Install the binary</h2>\n<pre>curl -fL https://zos-cli.jmikedupont2.workers.dev/ipfs/{first_bin} -o zos\nchmod +x zos\nsha256sum zos</pre>\n</body></html>\n",
         &commit[..12.min(commit.len())]
     )
 }
@@ -14465,12 +14465,8 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
     std::fs::copy(&binary, &bin_out)
         .map_err(|e| format!("copy {}: {e}", binary.display()))?;
 
-    let mut files: Vec<Value> = Vec::new();
-    for (path, role, mime) in [
-        (&source_path, "source", "application/gzip"),
-        (&bin_out, "binary", "application/octet-stream"),
-    ] {
-        let entry = if skip_publish {
+    let stage_or_publish = |path: &Path, role: &str, mime: &str| -> Result<Value, String> {
+        if skip_publish {
             let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let name = path
                 .file_name()
@@ -14478,7 +14474,7 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
                 .unwrap_or("")
                 .to_string();
             let key = format!("zos-cli/{version}/{name}");
-            json!({
+            Ok(json!({
                 "name": name,
                 "role": role,
                 "bytes": data.len(),
@@ -14487,7 +14483,7 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
                 "cid": archive_raw_cid(&data)?,
                 "nora": format!("{}/raw/{}", nora_public.trim_end_matches('/'), key),
                 "nora_local": format!("{}/raw/{}", nora_base.trim_end_matches('/'), key),
-            })
+            }))
         } else {
             bootstrap_zos_publish_file(
                 path,
@@ -14499,9 +14495,30 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
                 &ipfs_url,
                 &pastebin_api,
                 as_json,
-            )?
-        };
-        files.push(entry);
+            )
+        }
+    };
+
+    let cf = dir.join("cloudflare");
+    let static_dir = cf.join("static");
+    let mut files: Vec<Value> = Vec::new();
+    for (path, role, mime) in [
+        (&source_path, "source", "application/gzip"),
+        (&bin_out, "binary", "application/octet-stream"),
+    ] {
+        files.push(stage_or_publish(path, role, mime)?);
+    }
+    // The browser wasm runtime in cloudflare/static travels with the CLI: it
+    // gets a nora key and a CID like every other artifact.
+    for (name, role, mime) in [
+        ("nora.wasm", "wasm", "application/wasm"),
+        ("nora-wasm.js", "wasm-driver", "application/javascript"),
+        ("demo.html", "wasm-demo", "text/html"),
+    ] {
+        let path = static_dir.join(name);
+        if path.is_file() {
+            files.push(stage_or_publish(&path, role, mime)?);
+        }
     }
 
     let artifacts = json!({
@@ -14519,48 +14536,16 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
         format!("{}\n", serde_json::to_string_pretty(&artifacts).unwrap()),
     )
     .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let manifest_entry = if skip_publish {
-        let data = std::fs::read(&manifest_path).map_err(|e| format!("{}", e))?;
-        let name = manifest_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let key = format!("zos-cli/{version}/{name}");
-        json!({
-            "name": name,
-            "role": "manifest",
-            "bytes": data.len(),
-            "sha256": sha256_hex(&data),
-            "type": "application/json",
-            "cid": archive_raw_cid(&data)?,
-            "nora": format!("{}/raw/{}", nora_public.trim_end_matches('/'), key),
-            "nora_local": format!("{}/raw/{}", nora_base.trim_end_matches('/'), key),
-        })
-    } else {
-        bootstrap_zos_publish_file(
-            &manifest_path,
-            "manifest",
-            "application/json",
-            &version,
-            &nora_base,
-            &nora_public,
-            &ipfs_url,
-            &pastebin_api,
-            as_json,
-        )?
-    };
+    let manifest_entry = stage_or_publish(&manifest_path, "manifest", "application/json")?;
     let mut all_entries = files.clone();
     all_entries.push(manifest_entry);
 
-    let cf = dir.join("cloudflare");
     let assets = cf.join("assets");
     if assets.exists() {
         std::fs::remove_dir_all(&assets).map_err(|e| format!("{}: {e}", assets.display()))?;
     }
     std::fs::create_dir_all(assets.join("files"))
         .map_err(|e| format!("{}: {e}", assets.display()))?;
-    let static_dir = cf.join("static");
     if static_dir.is_dir() {
         if let Ok(rd) = std::fs::read_dir(&static_dir) {
             for entry in rd.flatten() {
@@ -14575,7 +14560,13 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
     for e in &all_entries {
         let name = e.get("name").and_then(Value::as_str).unwrap_or("");
         let cid = e.get("cid").and_then(Value::as_str).unwrap_or("");
-        if let Err(err) = std::fs::copy(build.join(name), assets.join("files").join(cid)) {
+        let from_build = build.join(name);
+        let source = if from_build.is_file() {
+            from_build
+        } else {
+            static_dir.join(name)
+        };
+        if let Err(err) = std::fs::copy(&source, assets.join("files").join(cid)) {
             return Err(format!("stage {name}: {err}"));
         }
         cid_map.insert(
