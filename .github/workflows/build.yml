@@ -247,18 +247,20 @@ jobs:
           if [ "$DEPLOY" = "true" ]; then ARGS+=(--deploy); fi
           echo "zos bootstrap zos ${ARGS[*]}"
 
-          # Capture everything: --json only prints JSON when the run succeeded,
-          # and a failure still has to reach the status page as text.
+          # Capture everything: the report shares stdout with the progress
+          # lines of the very commands that produce it, and a failure still
+          # has to reach the status page as text.
           set +e
           OUT="$(build/ci/zos bootstrap zos "${ARGS[@]}" 2>build/bootstrap.err)"
           CODE=$?
           set -e
           printf '%s\n' "$OUT" > build/bootstrap.out
+          rm -f build/bootstrap.json build/note.txt
 
-          NOTE=""
-          if printf '%s' "$OUT" | python3 -c 'import json,sys; json.load(sys.stdin)' \
-              >/dev/null 2>&1; then
-            printf '%s\n' "$OUT" > build/bootstrap.json
+          # first-json.py exits 1 only when there is no report at all; a
+          # report that says not ok is still a report and reaches the page.
+          if printf '%s' "$OUT" | python3 scripts/first-json.py \
+              > build/bootstrap.json 2>/dev/null; then
             python3 - <<'PY'
           import json
           report = json.load(open("build/bootstrap.json"))
@@ -273,11 +275,23 @@ jobs:
               raise SystemExit("bootstrap reported errors")
           PY
           else
+            rm -f build/bootstrap.json
             CODE=${CODE:-1}
             [ "$CODE" -eq 0 ] && CODE=1
-            NOTE="zos bootstrap zos exited ${CODE}: $(tail -c 400 build/bootstrap.err)"
-            printf '%s\n' "$NOTE" > build/note.txt
-            echo "$NOTE"
+            # The reason is on stdout — cmd_publish_verify prints `FAIL ...`
+            # there — while stderr only carries the summary line.
+            {
+              echo "zos bootstrap zos exited ${CODE}"
+              if [ -s build/bootstrap.err ]; then
+                echo "stderr:"
+                tail -c 600 build/bootstrap.err
+              fi
+              if [ -s build/bootstrap.out ]; then
+                echo "stdout:"
+                tail -c 600 build/bootstrap.out
+              fi
+            } > build/note.txt
+            cat build/note.txt
             exit "$CODE"
           fi
 
@@ -296,9 +310,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: zos-bootstrap-report-${{ github.sha }}
+          # out and err too: the next checkout in this workspace runs
+          # `git clean -ffdx` and would otherwise erase the only copy of what
+          # the step printed, which is where the reason lives when there is
+          # no report.
           path: |
             build/bootstrap.json
             build/note.txt
+            build/bootstrap.out
+            build/bootstrap.err
           if-no-files-found: ignore
           retention-days: 7
 
@@ -338,7 +358,6 @@ jobs:
         with:
           name: zos-bootstrap-report-${{ github.sha }}
           path: build
-          if-no-files-found: ignore
 
       - name: Publish the status page to nginx
         env:
@@ -352,6 +371,12 @@ jobs:
             ARGS=(build/bootstrap.json)
           else
             NOTE="no bootstrap report — rust: $RUST_RESULT, wasm: $WASM_RESULT, bootstrap: $BOOTSTRAP_RESULT"
+            # When the bootstrap job failed outright it wrote why into the
+            # note before its report went missing; that text is the reason
+            # and must not be replaced by the generic line.
+            if [ -s build/note.txt ]; then
+              NOTE="$(cat build/note.txt)"$'\n'"$NOTE"
+            fi
             printf '%s\n' "$NOTE" > build/note.txt
             ARGS=(build/missing.json --note "$NOTE")
           fi
