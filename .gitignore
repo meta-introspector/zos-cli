@@ -10,3 +10,6 @@
 # Vendored crates — not tracked; the crates are published to nora and the
 # flake fetches them from the nora registry.
 vendor/
+
+# Fetched source archives for distribution/sync.sh
+/distribution/cache/

@@ -244,6 +244,48 @@ It never prints credential values.
 publish script and is not committed. Deploy needs `wrangler` on PATH and the
 SOPS age key.
 
+## The self-hosting distribution
+
+Everything this host runs, with the source of every piece of it:
+
+```sh
+python3 distribution/scan.py     # re-scan the running host
+distribution/sync.sh list        # what the distribution contains
+distribution/sync.sh fetch [re]  # get a tool's source
+distribution/sync.sh build  [re] # build the ones that need building
+distribution/sync.sh publish     # push sources into nora for the next machine
+```
+
+`scan.py` reads the live systemd units — `/proc/<pid>/exe` and `argv`, not the
+unit's `ExecStart`, which for a nix-built binary names the dynamic loader — and
+writes two files: `inventory.json` (the evidence, one row per service) and
+`distribution.toml` (one table per source: `path`, `github`, `build`, `units`,
+`runtime`). An interpreter counts as the *runtime* a script needs, not as its
+source: `node /srv/foo.mjs` is serving the code in the repository containing
+`foo.mjs`.
+
+`sync.sh` fetches in this order, stopping at the first that answers:
+
+1. the checkout this host already has — what is running came from it;
+2. the cache an earlier sync left behind;
+3. **nora** (`NORA_URL`, default `http://127.0.0.1:4000`) under `dist/` — the
+   cheapest source there is, and the only one that works with no internet;
+4. the **GitHub archive** — public, so a GitHub-hosted runner that cannot
+   reach nora can still fetch every source. Whatever had to come from the
+   internet is published back to nora, so the next machine gets it locally.
+
+Building happens only where there is something to build: a nix package already
+in the store is used as it stands, a cargo source is built once, and something
+that runs from a script needs no build at all. Nothing is rebuilt that a
+machine already has.
+
+`nora/nora.toml` is the nora configuration, installed at the unit's
+`NORA_CONFIG_PATH` (`/mnt/data3/ci-root/srv/data1/nora/config/nora.toml`) and
+re-read on SIGHUP. It documents the three sources above: nora for what is
+already here, the Cloudflare-fronted crates.io proxy for crates nora has not
+seen yet (pulled through once, then local), and the GitHub archive URLs for
+source tarballs.
+
 ## License
 
 AGPL-3.0. See `Cargo.toml`.

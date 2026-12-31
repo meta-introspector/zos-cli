@@ -1,0 +1,1566 @@
+{
+  "generated": "2026-12-31T02:09:39+00:00",
+  "host": "mdupont-G470",
+  "services": 71,
+  "sources": 49,
+  "builds": {
+    "prebuilt": 14,
+    "git": 17,
+    "nix": 11,
+    "script": 22,
+    "cargo": 7
+  },
+  "by_source": {
+    "/home/mdupont/DOCS/nagios-tile-server.py": [
+      "nagios-tile-monitor.service"
+    ],
+    "/home/mdupont/bin/omnisearch-hub": [
+      "omnisearch-hub.service"
+    ],
+    "/home/mdupont/git/github.com/meta-introspector/ipld-car-ipc-shmem-linux-tasks/diagonalize/": [
+      "diagonalize-tile.service"
+    ],
+    "/home/mdupont/git/github.com/meta-introspector/projects.git": [
+      "kant-notebook-runner.service",
+      "kant-pastebin-federation.service",
+      "kant-pi-chat.service",
+      "repo-words.service"
+    ],
+    "/home/mdupont/git/github.com/meta-introspector/tools.git": [
+      "chroot-port-dashboard.service",
+      "kant-next-version.service"
+    ],
+    "/home/mdupont/projects/fast": [
+      "fast-repocache-worker.service",
+      "gui2proof-observability-capture.service"
+    ],
+    "/home/mdupont/projects/fleet-review/docker-publish-agent.sh": [
+      "docker-publish-agent.service"
+    ],
+    "/home/mdupont/projects/pastebin/server/forward.mjs": [
+      "kant-zk-forward-da51-export.service",
+      "kant-zk-forward-loader.service"
+    ],
+    "/home/mdupont/projects/system-manager-worktrees/buffy-onboard-chroot-20261108/scripts/pipelight-api.py": [
+      "pipelight-tasks-api.service"
+    ],
+    "/home/mdupont/zos-server/plugins/task-enricher/web/panel.py": [
+      "kant-vaicu-enricher.service",
+      "task-enricher-gui.service"
+    ],
+    "/mnt/data3/actions-runner-zos/run.sh": [
+      "zos-runner.service"
+    ],
+    "/mnt/data3/kant/pastebin-long-jobs/scripts/archive-publish-worker.py": [
+      "kant-archive-publish.service"
+    ],
+    "/mnt/data3/kant/pastebin-long-jobs/scripts/wasm-compile-server.py": [
+      "kant-wasm-compile.service"
+    ],
+    "/mnt/data3/kant/plugin-dock/plugin-dock.py": [
+      "kant-tile-plugins.service"
+    ],
+    "/mnt/data3/kant/tile-plan/tile-plan.py": [
+      "kant-tile-plan.service"
+    ],
+    "/mnt/data3/kant/tile-seal/tile-seal.py": [
+      "kant-tile-seal.service"
+    ],
+    "/mnt/data3/kant/tile-theseus/tile-theseus.py": [
+      "kant-tile-theseus.service"
+    ],
+    "/mnt/data3/projects/system-manager-p2p": [
+      "task-accounting.service"
+    ],
+    "/mnt/data3/supergit-out/merge-worker.py": [
+      "fast-merge-worker.service"
+    ],
+    "/mnt/data3/supergit-out/supergit-queue.py": [
+      "fast-supergit-queue.service"
+    ],
+    "/mnt/data3/zos-release/scripts/serve-iroh-release.sh": [
+      "kant-release-iroh.service"
+    ],
+    "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/archive.mjs": [
+      "kant-zk-archive.service"
+    ],
+    "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/forward.mjs": [
+      "kant-zk-forward.service"
+    ],
+    "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/relay.mjs": [
+      "kant-zk-relay.service"
+    ],
+    "/usr/local/lib/tracker-vault/vaultctl-serve.mjs": [
+      "tracker-vault.service"
+    ],
+    "bin:/home/mdupont/.local/bin/lean-ctx": [
+      "lean-ctx-mcp.service"
+    ],
+    "bin:/home/mdupont/bin/tile-server": [
+      "dasl-tiles-store.service"
+    ],
+    "bin:/mnt/data3/kant/pastebin-tiles-prod/tiles/pipeline-tile/target/release/pipeline": [
+      "kant-pipeline-tile.service"
+    ],
+    "bin:/mnt/data3/shm/blaze-release/blaze-v0.20261030.1-x86_64-unknown-linux-gnu/blaze-engine": [
+      "blaze-daemon.service"
+    ],
+    "bin:/mnt/data3/zos-cli-target/release/zos": [
+      "zos-bootstrap-dashboard.service"
+    ],
+    "bin:/opt/fast/bin/gui2proof-tile": [
+      "fast-gui2proof-tile.service"
+    ],
+    "bin:/opt/fast/bin/noc-task-manager": [
+      "fast-noc-task-manager.service"
+    ],
+    "bin:/opt/kagenti/bin/kagenti-daemon": [
+      "kagenti-daemon.service"
+    ],
+    "bin:/usr/bin/dbus-daemon": [
+      "dbus.service"
+    ],
+    "bin:/usr/lib/systemd/systemd": [
+      "user@1000.service"
+    ],
+    "bin:/usr/libexec/at-spi-bus-launcher": [
+      "at-spi-dbus-bus.service"
+    ],
+    "bin:/usr/libexec/xdg-document-portal": [
+      "xdg-document-portal.service"
+    ],
+    "bin:/usr/libexec/xdg-permission-store": [
+      "xdg-permission-store.service"
+    ],
+    "bin:/usr/local/bin/github-actions-api": [
+      "github-actions-api.service"
+    ],
+    "bin:/usr/local/bin/kant-microsite": [
+      "kant-microsite.service"
+    ],
+    "http://127.0.0.1:3001/mdupont/tracker.git": [
+      "kagenti-agent-golive-deck-native.service"
+    ],
+    "https://github.com/meta-introspector/services.git": [
+      "mcpdesk-wg-relay.service",
+      "zos-ipfs-chroot-repo.service",
+      "zos-ipfs-gateway.service"
+    ],
+    "https://github.com/meta-introspector/zos-task-enricher": [
+      "tile-action-worker.service",
+      "tile-server.service"
+    ],
+    "https://github.com/mfng/tracker": [
+      "golive-launch-dialog.service",
+      "thunk-relay-control.service",
+      "thunk-relay.service"
+    ],
+    "https://github.com/mfng/tracker.git": [
+      "tracker-cf-error-collector.service",
+      "tracker-mock-x-api.service",
+      "twitter-archive.service",
+      "twitter-tracker.service"
+    ],
+    "nix:cloudflared-2026.7.3": [
+      "thunk-relay-tunnel.service"
+    ],
+    "nix:fast-tiles-0.1.0": [
+      "fast-golive.service",
+      "fast-mdns.service",
+      "fast-onboard-tile.service",
+      "fast-pipelight-api.service",
+      "task-runner-findings.service"
+    ],
+    "nix:kagenti-native-0.1.0": [
+      "kagenti-ci.service",
+      "kagenti-mirror.service"
+    ],
+    "nix:nodejs-slim-24.18.0": [
+      "tracker-ladder.service",
+      "tracker-watch-fleet.service",
+      "twitterstorm-fleet-ui.service"
+    ]
+  },
+  "by_runtime": {
+    "nix:nodejs-slim-24.18.0": 10,
+    "nix:nodejs-slim-24.21.0": 5
+  },
+  "services_detail": [
+    {
+      "scope": "system",
+      "unit": "blaze-daemon.service",
+      "pid": 2783592,
+      "exe": "/mnt/data3/shm/blaze-release/blaze-v0.20261030.1-x86_64-unknown-linux-gnu/blaze-engine",
+      "argv": [
+        "/mnt/fast/shmem-apps/blaze-release/blaze-v0.20261030.1-x86_64-unknown-linux-gnu/blaze-engine",
+        "daemon"
+      ],
+      "runs": "/mnt/data3/shm/blaze-release/blaze-v0.20261030.1-x86_64-unknown-linux-gnu/blaze-engine",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/mnt/data3/shm/blaze-release/blaze-v0.20261030.1-x86_64-unknown-linux-gnu/blaze-engine",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "system",
+      "unit": "chroot-port-dashboard.service",
+      "pid": 1552030,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/home/mdupont/tools/chroot-port-dashboard/server.py",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8130"
+      ],
+      "runs": "/home/mdupont/tools/chroot-port-dashboard/server.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/home/mdupont/tools",
+      "remote": "/home/mdupont/git/github.com/meta-introspector/tools.git",
+      "source": "/home/mdupont/git/github.com/meta-introspector/tools.git",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "dasl-tiles-store.service",
+      "pid": 474095,
+      "exe": "/home/mdupont/bin/tile-server",
+      "argv": [
+        "/home/mdupont/bin/tile-server",
+        "serve",
+        "-d",
+        "127.0.0.1",
+        "-p",
+        "18090"
+      ],
+      "runs": "/home/mdupont/bin/tile-server",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/home/mdupont/bin/tile-server",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "system",
+      "unit": "diagonalize-tile.service",
+      "pid": 18637,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data1/time-2026/02-february/22/dasl/ipld-car-ipc-shmem-linux/tasks/diagonalize/tile-server/server.py"
+      ],
+      "runs": "/mnt/data1/time-2026/02-february/22/dasl/ipld-car-ipc-shmem-linux/tasks/diagonalize/tile-server/server.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/mnt/data1/time-2026/02-february/22/dasl/ipld-car-ipc-shmem-linux/tasks/diagonalize",
+      "remote": "/home/mdupont/git/github.com/meta-introspector/ipld-car-ipc-shmem-linux-tasks/diagonalize/",
+      "source": "/home/mdupont/git/github.com/meta-introspector/ipld-car-ipc-shmem-linux-tasks/diagonalize/",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "fast-golive.service",
+      "pid": 3066479,
+      "exe": "/nix/store/nxgj3v0g9g1ir958cxkqydh1jfrssilm-fast-tiles-0.1.0/bin/blaze-golive-api",
+      "argv": [
+        "/nix/store/nxgj3v0g9g1ir958cxkqydh1jfrssilm-fast-tiles-0.1.0/bin/blaze-golive-api",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "8080"
+      ],
+      "runs": "/nix/store/nxgj3v0g9g1ir958cxkqydh1jfrssilm-fast-tiles-0.1.0/bin/blaze-golive-api",
+      "interpreter": "fast-tiles-0.1.0",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:fast-tiles-0.1.0",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "fast-gui2proof-tile.service",
+      "pid": 841808,
+      "exe": "/opt/fast/bin/gui2proof-tile",
+      "argv": [
+        "/opt/fast/bin/gui2proof-tile",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "8404"
+      ],
+      "runs": "/opt/fast/bin/gui2proof-tile",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/opt/fast/bin/gui2proof-tile",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "system",
+      "unit": "fast-mdns.service",
+      "pid": 2748219,
+      "exe": "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/mdns-announce",
+      "argv": [
+        "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/mdns-announce",
+        "announce",
+        "--table",
+        "/etc/portd/ports.json"
+      ],
+      "runs": "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/mdns-announce",
+      "interpreter": "fast-tiles-0.1.0",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:fast-tiles-0.1.0",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "fast-merge-worker.service",
+      "pid": 2752085,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/supergit-out/merge-worker.py"
+      ],
+      "runs": "/mnt/data3/supergit-out/merge-worker.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/mnt/data3/supergit-out/merge-worker.py",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "fast-noc-task-manager.service",
+      "pid": 1869225,
+      "exe": "/opt/fast/bin/noc-task-manager",
+      "argv": [
+        "/opt/fast/bin/noc-task-manager",
+        "--tasks-dir",
+        "/home/mdupont/dotagents/tasks",
+        "--runs-dir",
+        "/home/mdupont/runs",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8861"
+      ],
+      "runs": "/opt/fast/bin/noc-task-manager",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/opt/fast/bin/noc-task-manager",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "system",
+      "unit": "fast-onboard-tile.service",
+      "pid": 3973028,
+      "exe": "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/onboard-tile",
+      "argv": [
+        "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/onboard-tile",
+        "serve",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "8872",
+        "--home",
+        "/home/mdupont",
+        "--public-prefix",
+        "/pastebin/onboard"
+      ],
+      "runs": "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/onboard-tile",
+      "interpreter": "fast-tiles-0.1.0",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:fast-tiles-0.1.0",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "fast-pipelight-api.service",
+      "pid": 3475115,
+      "exe": "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/pipelight-api",
+      "argv": [
+        "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/pipelight-api",
+        "--root",
+        "/home/mdupont/projects/fast",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8091",
+        "--pipelight",
+        "/home/mdupont/.local/bin/pipelight",
+        "--allow",
+        "chroot-declare,planner,planner-step,rust-services,fast-chain,fast-build,fast-deploy,fast-ipfs-publish,fast-ipfs-check,nix-tiles,repocache-check,repocache-starred,repocache-ingest",
+        "--approve",
+        "rust-services"
+      ],
+      "runs": "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/pipelight-api",
+      "interpreter": "fast-tiles-0.1.0",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:fast-tiles-0.1.0",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "fast-repocache-worker.service",
+      "pid": 3995307,
+      "exe": "/usr/bin/bash",
+      "argv": [
+        "bash",
+        "/home/mdupont/projects/fast/deploy/bin/repocache-worker"
+      ],
+      "runs": "/home/mdupont/projects/fast/deploy/bin/repocache-worker",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/home/mdupont/projects/fast",
+      "remote": null,
+      "source": "/home/mdupont/projects/fast",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "fast-supergit-queue.service",
+      "pid": 1115,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/supergit-out/supergit-queue.py",
+        "work"
+      ],
+      "runs": "/mnt/data3/supergit-out/supergit-queue.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/mnt/data3/supergit-out/supergit-queue.py",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "github-actions-api.service",
+      "pid": 165579,
+      "exe": "/usr/local/bin/github-actions-api",
+      "argv": [
+        "/usr/local/bin/github-actions-api"
+      ],
+      "runs": "/usr/local/bin/github-actions-api",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/usr/local/bin/github-actions-api",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "system",
+      "unit": "golive-launch-dialog.service",
+      "pid": 3555800,
+      "exe": "/nix/store/fisi9algzl2pcxb2xfhgp2yw5mzjfdwg-nodejs-slim-24.21.0/bin/node",
+      "argv": [
+        "/nix/store/fisi9algzl2pcxb2xfhgp2yw5mzjfdwg-nodejs-slim-24.21.0/bin/node",
+        "/mnt/data1/twitterstorm/tracker/scripts/golive-launch-dialog.mjs"
+      ],
+      "runs": "/mnt/data1/twitterstorm/tracker/scripts/golive-launch-dialog.mjs",
+      "interpreter": "nodejs-slim-24.21.0",
+      "runtime": "nix:nodejs-slim-24.21.0",
+      "repo": "/mnt/data1/twitterstorm/tracker",
+      "remote": "https://github.com/mfng/tracker",
+      "source": "https://github.com/mfng/tracker",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "gui2proof-observability-capture.service",
+      "pid": 1126,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/home/mdupont/projects/fast/deploy/observability/capture_service.py",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "8412",
+        "--bundle",
+        "/mnt/data3/dotagents/observability/obs-daisy-20261219-3-links-v1"
+      ],
+      "runs": "/home/mdupont/projects/fast/deploy/observability/capture_service.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/home/mdupont/projects/fast",
+      "remote": null,
+      "source": "/home/mdupont/projects/fast",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "kagenti-ci.service",
+      "pid": 1940569,
+      "exe": "/nix/store/625scmapn91ab8cizyb91w0j7zwyqwij-kagenti-native-0.1.0/bin/kagenti-daemon",
+      "argv": [
+        "/nix/store/625scmapn91ab8cizyb91w0j7zwyqwij-kagenti-native-0.1.0/bin/kagenti-daemon"
+      ],
+      "runs": "/nix/store/625scmapn91ab8cizyb91w0j7zwyqwij-kagenti-native-0.1.0/bin/kagenti-daemon",
+      "interpreter": "kagenti-native-0.1.0",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:kagenti-native-0.1.0",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "kagenti-daemon.service",
+      "pid": 1762611,
+      "exe": "/opt/kagenti/bin/kagenti-daemon",
+      "argv": [
+        "/opt/kagenti/bin/kagenti-daemon"
+      ],
+      "runs": "/opt/kagenti/bin/kagenti-daemon",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/opt/kagenti/bin/kagenti-daemon",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "system",
+      "unit": "kagenti-mirror.service",
+      "pid": 1941171,
+      "exe": "/nix/store/625scmapn91ab8cizyb91w0j7zwyqwij-kagenti-native-0.1.0/bin/kagenti-daemon",
+      "argv": [
+        "/nix/store/625scmapn91ab8cizyb91w0j7zwyqwij-kagenti-native-0.1.0/bin/kagenti-daemon"
+      ],
+      "runs": "/nix/store/625scmapn91ab8cizyb91w0j7zwyqwij-kagenti-native-0.1.0/bin/kagenti-daemon",
+      "interpreter": "kagenti-native-0.1.0",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:kagenti-native-0.1.0",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-archive-publish.service",
+      "pid": 2141501,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/kant/pastebin-long-jobs/scripts/archive-publish-worker.py"
+      ],
+      "runs": "/mnt/data3/kant/pastebin-long-jobs/scripts/archive-publish-worker.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/mnt/data3/kant/pastebin-long-jobs/scripts/archive-publish-worker.py",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-microsite.service",
+      "pid": 103288,
+      "exe": "/usr/local/bin/kant-microsite",
+      "argv": [
+        "/usr/local/bin/kant-microsite"
+      ],
+      "runs": "/usr/local/bin/kant-microsite",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/usr/local/bin/kant-microsite",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-next-version.service",
+      "pid": 3756282,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/home/mdupont/tools/zos-next-version-worker.py"
+      ],
+      "runs": "/home/mdupont/tools/zos-next-version-worker.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/home/mdupont/tools",
+      "remote": "/home/mdupont/git/github.com/meta-introspector/tools.git",
+      "source": "/home/mdupont/git/github.com/meta-introspector/tools.git",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-notebook-runner.service",
+      "pid": 1139,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/projects_real/pastebin/tools/notebook-runner.py"
+      ],
+      "runs": "/mnt/data3/projects_real/pastebin/tools/notebook-runner.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/mnt/data3/projects_real",
+      "remote": "/home/mdupont/git/github.com/meta-introspector/projects.git",
+      "source": "/home/mdupont/git/github.com/meta-introspector/projects.git",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-pastebin-federation.service",
+      "pid": 2748220,
+      "exe": "/nix/store/fisi9algzl2pcxb2xfhgp2yw5mzjfdwg-nodejs-slim-24.21.0/bin/node",
+      "argv": [
+        "/nix/store/fisi9algzl2pcxb2xfhgp2yw5mzjfdwg-nodejs-slim-24.21.0/bin/node",
+        "/mnt/data3/projects_real/pastebin/scripts/pastebin-federation.mjs"
+      ],
+      "runs": "/mnt/data3/projects_real/pastebin/scripts/pastebin-federation.mjs",
+      "interpreter": "nodejs-slim-24.21.0",
+      "runtime": "nix:nodejs-slim-24.21.0",
+      "repo": "/mnt/data3/projects_real",
+      "remote": "/home/mdupont/git/github.com/meta-introspector/projects.git",
+      "source": "/home/mdupont/git/github.com/meta-introspector/projects.git",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-pi-chat.service",
+      "pid": 1140,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/projects_real/pastebin/tools/pi-chat-bridge.py"
+      ],
+      "runs": "/mnt/data3/projects_real/pastebin/tools/pi-chat-bridge.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/mnt/data3/projects_real",
+      "remote": "/home/mdupont/git/github.com/meta-introspector/projects.git",
+      "source": "/home/mdupont/git/github.com/meta-introspector/projects.git",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-pipeline-tile.service",
+      "pid": 41369,
+      "exe": "/mnt/data3/kant/pastebin-tiles-prod/tiles/pipeline-tile/target/release/pipeline",
+      "argv": [
+        "/mnt/data3/kant/pastebin-tiles-prod/tiles/pipeline-tile/target/release/pipeline",
+        "serve",
+        "--port",
+        "8092",
+        "--allow",
+        "publish-nora-tiles,cicd-full,build-pastebin-server,publish-nora-server,deploy-chroot-beta,verify-cicd,build-terrars",
+        "--pipelight",
+        "/home/mdupont/.local/bin/pipelight"
+      ],
+      "runs": "/mnt/data3/kant/pastebin-tiles-prod/tiles/pipeline-tile/target/release/pipeline",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/mnt/data3/kant/pastebin-tiles-prod/tiles/pipeline-tile/target/release/pipeline",
+      "build": "cargo"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-release-iroh.service",
+      "pid": 737423,
+      "exe": "/usr/bin/bash",
+      "argv": [
+        "/bin/bash",
+        "/mnt/data3/zos-release/scripts/serve-iroh-release.sh"
+      ],
+      "runs": "/mnt/data3/zos-release/scripts/serve-iroh-release.sh",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/mnt/data3/zos-release/scripts/serve-iroh-release.sh",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-tile-plan.service",
+      "pid": 18784,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/kant/tile-plan/tile-plan.py"
+      ],
+      "runs": "/mnt/data3/kant/tile-plan/tile-plan.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/mnt/data3/kant/tile-plan/tile-plan.py",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-tile-plugins.service",
+      "pid": 18797,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/kant/plugin-dock/plugin-dock.py"
+      ],
+      "runs": "/mnt/data3/kant/plugin-dock/plugin-dock.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/mnt/data3/kant/plugin-dock/plugin-dock.py",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-tile-seal.service",
+      "pid": 1144,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/kant/tile-seal/tile-seal.py",
+        "--root",
+        "/mnt/data3/kant/tile-seal",
+        "--name",
+        "tile-post-v3",
+        "serve",
+        "--port",
+        "8120"
+      ],
+      "runs": "/mnt/data3/kant/tile-seal/tile-seal.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/mnt/data3/kant/tile-seal/tile-seal.py",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-tile-theseus.service",
+      "pid": 1185,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/kant/tile-theseus/tile-theseus.py"
+      ],
+      "runs": "/mnt/data3/kant/tile-theseus/tile-theseus.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/mnt/data3/kant/tile-theseus/tile-theseus.py",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-vaicu-enricher.service",
+      "pid": 47254,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/home/mdupont/zos-server/plugins/task-enricher/web/panel.py"
+      ],
+      "runs": "/home/mdupont/zos-server/plugins/task-enricher/web/panel.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/home/mdupont/zos-server/plugins/task-enricher/web/panel.py",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-wasm-compile.service",
+      "pid": 993158,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/kant/pastebin-long-jobs/scripts/wasm-compile-server.py",
+        "--port",
+        "8125"
+      ],
+      "runs": "/mnt/data3/kant/pastebin-long-jobs/scripts/wasm-compile-server.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/mnt/data3/kant/pastebin-long-jobs/scripts/wasm-compile-server.py",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-zk-archive.service",
+      "pid": 1149,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/archive.mjs",
+        "--rooms",
+        "/var/lib/kant-zk/rooms",
+        "--relay",
+        "https://solana.solfunmeme.com/relay",
+        "--backend",
+        "https://solana.solfunmeme.com/pastebin"
+      ],
+      "runs": "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/archive.mjs",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": "nix:nodejs-slim-24.18.0",
+      "repo": null,
+      "remote": null,
+      "source": "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/archive.mjs",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-zk-forward-da51-export.service",
+      "pid": 1146,
+      "exe": "/nix/store/fisi9algzl2pcxb2xfhgp2yw5mzjfdwg-nodejs-slim-24.21.0/bin/node",
+      "argv": [
+        "/nix/store/fisi9algzl2pcxb2xfhgp2yw5mzjfdwg-nodejs-slim-24.21.0/bin/node",
+        "/home/mdupont/projects/pastebin/server/forward.mjs",
+        "--invite",
+        "https://ipfs-public.jmikedupont2.workers.dev/loader#6b7a696e76697465:68747470733a2f2f697066732d7075626c69632e6a6d696b656475706f6e74322e776f726b6572732e6465762f72656c6179:f03dfb8607bd2b9aea622c7395303ac1df375dec1f453d02ae4654067749f577:62756666792d646961676f6e616c2d686f7374",
+        "--from",
+        "https://solana.solfunmeme.com/relay",
+        "--to",
+        "https://ipfs-public.jmikedupont2.workers.dev/relay",
+        "--both",
+        "--state",
+        "/var/lib/kant-zk/forward",
+        "--interval",
+        "60",
+        "--wait",
+        "0",
+        "--max-interval",
+        "900"
+      ],
+      "runs": "/home/mdupont/projects/pastebin/server/forward.mjs",
+      "interpreter": "nodejs-slim-24.21.0",
+      "runtime": "nix:nodejs-slim-24.21.0",
+      "repo": null,
+      "remote": null,
+      "source": "/home/mdupont/projects/pastebin/server/forward.mjs",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-zk-forward-loader.service",
+      "pid": 1147,
+      "exe": "/nix/store/fisi9algzl2pcxb2xfhgp2yw5mzjfdwg-nodejs-slim-24.21.0/bin/node",
+      "argv": [
+        "/nix/store/fisi9algzl2pcxb2xfhgp2yw5mzjfdwg-nodejs-slim-24.21.0/bin/node",
+        "/home/mdupont/projects/pastebin/server/forward.mjs",
+        "--invite",
+        "https://ipfs-public.jmikedupont2.workers.dev/loader#6b7a696e76697465:68747470733a2f2f736f6c616e612e736f6c66756e6d656d652e636f6d2f72656c6179:e9325180adbb8fa593611cfd3f38b4c9eff8af56a94f1e50d0219249215591c1:6c6f616465722d7075626c6973686572",
+        "--from",
+        "https://solana.solfunmeme.com/relay",
+        "--to",
+        "https://ipfs-public.jmikedupont2.workers.dev/relay",
+        "--both",
+        "--state",
+        "/var/lib/kant-zk/forward",
+        "--interval",
+        "60",
+        "--wait",
+        "0",
+        "--max-interval",
+        "900"
+      ],
+      "runs": "/home/mdupont/projects/pastebin/server/forward.mjs",
+      "interpreter": "nodejs-slim-24.21.0",
+      "runtime": "nix:nodejs-slim-24.21.0",
+      "repo": null,
+      "remote": null,
+      "source": "/home/mdupont/projects/pastebin/server/forward.mjs",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-zk-forward.service",
+      "pid": 2752086,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/forward.mjs",
+        "--invite",
+        "https://ipfs-public.jmikedupont2.workers.dev/loader#6b7a696e76697465:68747470733a2f2f736f6c616e612e736f6c66756e6d656d652e636f6d2f72656c6179:e9325180adbb8fa593611cfd3f38b4c9eff8af56a94f1e50d0219249215591c1:6c6f616465722d7075626c6973686572",
+        "--from",
+        "https://solana.solfunmeme.com/relay",
+        "--to",
+        "https://kant-zk-relay.jmikedupont2.workers.dev",
+        "--state",
+        "/var/lib/kant-zk/forward"
+      ],
+      "runs": "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/forward.mjs",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": "nix:nodejs-slim-24.18.0",
+      "repo": null,
+      "remote": null,
+      "source": "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/forward.mjs",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "kant-zk-relay.service",
+      "pid": 2295228,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/relay.mjs",
+        "--port",
+        "8787",
+        "--host",
+        "127.0.0.1",
+        "--static",
+        "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/web"
+      ],
+      "runs": "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/relay.mjs",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": "nix:nodejs-slim-24.18.0",
+      "repo": null,
+      "remote": null,
+      "source": "/nix/store/ahk27j1gji9ga8vcn2cpqzhz5rrsd2z6-source/server/relay.mjs",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "lean-ctx-mcp.service",
+      "pid": 717883,
+      "exe": "/home/mdupont/.local/bin/lean-ctx",
+      "argv": [
+        "/home/mdupont/.local/bin/lean-ctx",
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8871",
+        "--auth-token",
+        "--json",
+        "--stateless"
+      ],
+      "runs": "/home/mdupont/.local/bin/lean-ctx",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/home/mdupont/.local/bin/lean-ctx",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "system",
+      "unit": "mcpdesk-wg-relay.service",
+      "pid": 103432,
+      "exe": "/mnt/data1/nix/time/2024/12/10/swarms-terraform/services/submodules/zos-server/plugins/mcpdesk-wg/target/release/mcpdesk-wg-relay",
+      "argv": [
+        "/home/mdupont/zos-server/plugins/mcpdesk-wg/target/release/mcpdesk-wg-relay"
+      ],
+      "runs": "/mnt/data1/nix/time/2024/12/10/swarms-terraform/services/submodules/zos-server/plugins/mcpdesk-wg/target/release/mcpdesk-wg-relay",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/mnt/data1/nix/time/2024/12/10/swarms-terraform/services",
+      "remote": "https://github.com/meta-introspector/services.git",
+      "source": "https://github.com/meta-introspector/services.git",
+      "build": "cargo"
+    },
+    {
+      "scope": "system",
+      "unit": "nagios-tile-monitor.service",
+      "pid": 1152,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/home/mdupont/DOCS/nagios-tile-server.py",
+        "--port",
+        "8800"
+      ],
+      "runs": "/home/mdupont/DOCS/nagios-tile-server.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/home/mdupont/DOCS/nagios-tile-server.py",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "omnisearch-hub.service",
+      "pid": 1155,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/home/mdupont/bin/omnisearch-hub",
+        "--serve"
+      ],
+      "runs": "/home/mdupont/bin/omnisearch-hub",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/home/mdupont/bin/omnisearch-hub",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "task-accounting.service",
+      "pid": 2317319,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/mnt/data3/projects/system-manager-p2p/task-accounting/task_accounting.py",
+        "loop",
+        "--interval",
+        "30"
+      ],
+      "runs": "/mnt/data3/projects/system-manager-p2p/task-accounting/task_accounting.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/mnt/data3/projects/system-manager-p2p",
+      "remote": null,
+      "source": "/mnt/data3/projects/system-manager-p2p",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "task-runner-findings.service",
+      "pid": 2184402,
+      "exe": "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/findings-server",
+      "argv": [
+        "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/findings-server",
+        "--findings",
+        "/mnt/data3/kant/tmux/tools/findings/findings.json",
+        "--state",
+        "/home/mdupont/.cache/task-runner-findings",
+        "--repo",
+        "/mnt/data3/kant/tmux",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18100"
+      ],
+      "runs": "/nix/store/arbxszk16pywrrfbw64fc12b2jqwajyq-fast-tiles-0.1.0/bin/findings-server",
+      "interpreter": "fast-tiles-0.1.0",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:fast-tiles-0.1.0",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "thunk-relay-control.service",
+      "pid": 2295414,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "/mnt/data1/twitterstorm/tracker/thunk-relay/control-plane.mjs"
+      ],
+      "runs": "/mnt/data1/twitterstorm/tracker/thunk-relay/control-plane.mjs",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": "nix:nodejs-slim-24.18.0",
+      "repo": "/mnt/data1/twitterstorm/tracker",
+      "remote": "https://github.com/mfng/tracker",
+      "source": "https://github.com/mfng/tracker",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "thunk-relay-tunnel.service",
+      "pid": 187852,
+      "exe": "/nix/store/s3yaii1qvvcwv3hji1d924bzpwdcvawi-cloudflared-2026.7.3/bin/cloudflared",
+      "argv": [
+        "/nix/store/s3yaii1qvvcwv3hji1d924bzpwdcvawi-cloudflared-2026.7.3/bin/cloudflared",
+        "tunnel",
+        "--no-autoupdate",
+        "--protocol",
+        "http2",
+        "--url",
+        "http://127.0.0.1:8971"
+      ],
+      "runs": "/nix/store/s3yaii1qvvcwv3hji1d924bzpwdcvawi-cloudflared-2026.7.3/bin/cloudflared",
+      "interpreter": "cloudflared-2026.7.3",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:cloudflared-2026.7.3",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "thunk-relay.service",
+      "pid": 2740414,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "/mnt/data1/twitterstorm/tracker/thunk-relay/thunk-relay.mjs"
+      ],
+      "runs": "/mnt/data1/twitterstorm/tracker/thunk-relay/thunk-relay.mjs",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": "nix:nodejs-slim-24.18.0",
+      "repo": "/mnt/data1/twitterstorm/tracker",
+      "remote": "https://github.com/mfng/tracker",
+      "source": "https://github.com/mfng/tracker",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "tile-action-worker.service",
+      "pid": 4047436,
+      "exe": "/home/mdupont/projects/task-enricher/target/release/tile-worker",
+      "argv": [
+        "/home/mdupont/projects/task-enricher/target/release/tile-worker"
+      ],
+      "runs": "/home/mdupont/projects/task-enricher/target/release/tile-worker",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/home/mdupont/projects/task-enricher",
+      "remote": "https://github.com/meta-introspector/zos-task-enricher",
+      "source": "https://github.com/meta-introspector/zos-task-enricher",
+      "build": "cargo"
+    },
+    {
+      "scope": "system",
+      "unit": "tile-server.service",
+      "pid": 4094583,
+      "exe": "/home/mdupont/projects/task-enricher/target/release/tile-server",
+      "argv": [
+        "/home/mdupont/projects/task-enricher/target/release/tile-server",
+        "serve",
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        "8860"
+      ],
+      "runs": "/home/mdupont/projects/task-enricher/target/release/tile-server",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/home/mdupont/projects/task-enricher",
+      "remote": "https://github.com/meta-introspector/zos-task-enricher",
+      "source": "https://github.com/meta-introspector/zos-task-enricher",
+      "build": "cargo"
+    },
+    {
+      "scope": "system",
+      "unit": "tracker-cf-error-collector.service",
+      "pid": 3580031,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "/mnt/data1/twitterstorm/tracker-golive/scripts/cf-error-collector.mjs",
+        "--workers",
+        "tracker,twitterstorm-control-node"
+      ],
+      "runs": "/mnt/data1/twitterstorm/tracker-golive/scripts/cf-error-collector.mjs",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": "nix:nodejs-slim-24.18.0",
+      "repo": "/mnt/data1/twitterstorm",
+      "remote": "https://github.com/mfng/tracker.git",
+      "source": "https://github.com/mfng/tracker.git",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "tracker-ladder.service",
+      "pid": 3550457,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "./node_modules/tsx/dist/cli.mjs",
+        "scripts/dashboard-server.ts"
+      ],
+      "runs": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:nodejs-slim-24.18.0",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "tracker-mock-x-api.service",
+      "pid": 3657746,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "/mnt/data1/twitterstorm/worktrees/prod-main-20261004/node_modules/tsx/dist/cli.mjs",
+        "scripts/mock-x-api-server-inline.ts"
+      ],
+      "runs": "/mnt/data1/twitterstorm/worktrees/prod-main-20261004/node_modules/tsx/dist/cli.mjs",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": "nix:nodejs-slim-24.18.0",
+      "repo": "/mnt/data1/twitterstorm",
+      "remote": "https://github.com/mfng/tracker.git",
+      "source": "https://github.com/mfng/tracker.git",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "tracker-vault.service",
+      "pid": 3550446,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "/usr/local/lib/tracker-vault/vaultctl-serve.mjs"
+      ],
+      "runs": "/usr/local/lib/tracker-vault/vaultctl-serve.mjs",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": "nix:nodejs-slim-24.18.0",
+      "repo": null,
+      "remote": null,
+      "source": "/usr/local/lib/tracker-vault/vaultctl-serve.mjs",
+      "build": "script"
+    },
+    {
+      "scope": "system",
+      "unit": "tracker-watch-fleet.service",
+      "pid": 3550799,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "scripts/watch-fleet-supervisor.mjs"
+      ],
+      "runs": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:nodejs-slim-24.18.0",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "twitter-archive.service",
+      "pid": 3551177,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "/mnt/data1/twitterstorm/worktrees/prod-main-20261004/node_modules/tsx/dist/cli.mjs",
+        "scripts/archive-and-body-server.ts"
+      ],
+      "runs": "/mnt/data1/twitterstorm/worktrees/prod-main-20261004/node_modules/tsx/dist/cli.mjs",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": "nix:nodejs-slim-24.18.0",
+      "repo": "/mnt/data1/twitterstorm",
+      "remote": "https://github.com/mfng/tracker.git",
+      "source": "https://github.com/mfng/tracker.git",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "twitter-tracker.service",
+      "pid": 2798895,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "/mnt/data1/twitterstorm/worktrees/prod-main-20261004/node_modules/tsx/dist/cli.mjs",
+        "src/server.ts"
+      ],
+      "runs": "/mnt/data1/twitterstorm/worktrees/prod-main-20261004/node_modules/tsx/dist/cli.mjs",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": "nix:nodejs-slim-24.18.0",
+      "repo": "/mnt/data1/twitterstorm",
+      "remote": "https://github.com/mfng/tracker.git",
+      "source": "https://github.com/mfng/tracker.git",
+      "build": "git"
+    },
+    {
+      "scope": "system",
+      "unit": "twitterstorm-fleet-ui.service",
+      "pid": 3553079,
+      "exe": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "argv": [
+        "/nix/store/x98gls54ki3fmm2pv2cmi6z8mcda6glk-nodejs-24.18.0/bin/node",
+        "node_modules/tsx/dist/cli.mjs",
+        "src/fleet-ui/server.ts"
+      ],
+      "runs": "/nix/store/p8hbhn8hdqz5p3a7y6dvi1y1x8nriybl-nodejs-slim-24.18.0/bin/node",
+      "interpreter": "nodejs-slim-24.18.0",
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "nix:nodejs-slim-24.18.0",
+      "build": "nix"
+    },
+    {
+      "scope": "system",
+      "unit": "user@1000.service",
+      "pid": 1214,
+      "exe": "/usr/lib/systemd/systemd",
+      "argv": [
+        "/lib/systemd/systemd",
+        "--user"
+      ],
+      "runs": "/usr/lib/systemd/systemd",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/usr/lib/systemd/systemd",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "system",
+      "unit": "zos-bootstrap-dashboard.service",
+      "pid": 470319,
+      "exe": "/mnt/data3/zos-cli-target/release/zos",
+      "argv": [
+        "/mnt/data3/zos-cli-target/release/zos",
+        "bootstrap",
+        "dashboard",
+        "--dir",
+        "/home/mdupont/projects/freebuff2",
+        "--port",
+        "8790"
+      ],
+      "runs": "/mnt/data3/zos-cli-target/release/zos",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/mnt/data3/zos-cli-target/release/zos",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "system",
+      "unit": "zos-ipfs-chroot-repo.service",
+      "pid": 43473,
+      "exe": "/mnt/data1/nix/time/2024/12/10/swarms-terraform/services/submodules/zos-server/target/release/zos_server",
+      "argv": [
+        "/home/mdupont/zos-server/target/release/zos_server",
+        "ipfs-gateway"
+      ],
+      "runs": "/mnt/data1/nix/time/2024/12/10/swarms-terraform/services/submodules/zos-server/target/release/zos_server",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/mnt/data1/nix/time/2024/12/10/swarms-terraform/services",
+      "remote": "https://github.com/meta-introspector/services.git",
+      "source": "https://github.com/meta-introspector/services.git",
+      "build": "cargo"
+    },
+    {
+      "scope": "system",
+      "unit": "zos-ipfs-gateway.service",
+      "pid": 43496,
+      "exe": "/mnt/data1/nix/time/2024/12/10/swarms-terraform/services/submodules/zos-server/target/release/zos_server",
+      "argv": [
+        "/home/mdupont/zos-server/target/release/zos_server",
+        "ipfs-gateway"
+      ],
+      "runs": "/mnt/data1/nix/time/2024/12/10/swarms-terraform/services/submodules/zos-server/target/release/zos_server",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/mnt/data1/nix/time/2024/12/10/swarms-terraform/services",
+      "remote": "https://github.com/meta-introspector/services.git",
+      "source": "https://github.com/meta-introspector/services.git",
+      "build": "cargo"
+    },
+    {
+      "scope": "user",
+      "unit": "at-spi-dbus-bus.service",
+      "pid": 3595617,
+      "exe": "/usr/libexec/at-spi-bus-launcher",
+      "argv": [
+        "/usr/libexec/at-spi-bus-launcher"
+      ],
+      "runs": "/usr/libexec/at-spi-bus-launcher",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/usr/libexec/at-spi-bus-launcher",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "user",
+      "unit": "dbus.service",
+      "pid": 79261,
+      "exe": "/usr/bin/dbus-daemon",
+      "argv": [
+        "/usr/bin/dbus-daemon",
+        "--session",
+        "--address=systemd:",
+        "--nofork",
+        "--nopidfile",
+        "--systemd-activation",
+        "--syslog-only"
+      ],
+      "runs": "/usr/bin/dbus-daemon",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/usr/bin/dbus-daemon",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "user",
+      "unit": "docker-publish-agent.service",
+      "pid": 1951,
+      "exe": "/usr/bin/bash",
+      "argv": [
+        "/bin/bash",
+        "/home/mdupont/projects/fleet-review/docker-publish-agent.sh"
+      ],
+      "runs": "/home/mdupont/projects/fleet-review/docker-publish-agent.sh",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/home/mdupont/projects/fleet-review/docker-publish-agent.sh",
+      "build": "script"
+    },
+    {
+      "scope": "user",
+      "unit": "kagenti-agent-golive-deck-native.service",
+      "pid": 1969,
+      "exe": "/nix/store/fisi9algzl2pcxb2xfhgp2yw5mzjfdwg-nodejs-slim-24.21.0/bin/node",
+      "argv": [
+        "/nix/store/fisi9algzl2pcxb2xfhgp2yw5mzjfdwg-nodejs-slim-24.21.0/bin/node",
+        "/mnt/data3/ci-root/srv/app/src/tracker/scripts/golive-serve.mjs"
+      ],
+      "runs": "/mnt/data3/ci-root/srv/app/src/tracker/scripts/golive-serve.mjs",
+      "interpreter": "nodejs-slim-24.21.0",
+      "runtime": "nix:nodejs-slim-24.21.0",
+      "repo": "/mnt/data3/ci-root/srv/app/src/tracker",
+      "remote": "http://127.0.0.1:3001/mdupont/tracker.git",
+      "source": "http://127.0.0.1:3001/mdupont/tracker.git",
+      "build": "git"
+    },
+    {
+      "scope": "user",
+      "unit": "pipelight-tasks-api.service",
+      "pid": 120938,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/home/mdupont/projects/system-manager-worktrees/buffy-onboard-chroot-20261108/scripts/pipelight-api.py",
+        "--root",
+        "/home/mdupont/dotagents",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8093"
+      ],
+      "runs": "/home/mdupont/projects/system-manager-worktrees/buffy-onboard-chroot-20261108/scripts/pipelight-api.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/home/mdupont/projects/system-manager-worktrees/buffy-onboard-chroot-20261108/scripts/pipelight-api.py",
+      "build": "script"
+    },
+    {
+      "scope": "user",
+      "unit": "repo-words.service",
+      "pid": 193272,
+      "exe": "/mnt/data3/projects_real/pastebin/target/release/repo-words",
+      "argv": [
+        "/mnt/data3/projects_real/pastebin/target/release/repo-words",
+        "--watch",
+        "300",
+        "--jobs",
+        "64",
+        "--pool",
+        "http://127.0.0.1:8155",
+        "--roots",
+        "/mnt/data1/git,/mnt/data3/git",
+        "--out",
+        "/mnt/data3/kant/repo-index/words-service.json",
+        "--heartbeat",
+        "service/repo-words"
+      ],
+      "runs": "/mnt/data3/projects_real/pastebin/target/release/repo-words",
+      "interpreter": null,
+      "runtime": null,
+      "repo": "/mnt/data3/projects_real",
+      "remote": "/home/mdupont/git/github.com/meta-introspector/projects.git",
+      "source": "/home/mdupont/git/github.com/meta-introspector/projects.git",
+      "build": "cargo"
+    },
+    {
+      "scope": "user",
+      "unit": "task-enricher-gui.service",
+      "pid": 86607,
+      "exe": "/usr/bin/python3.10",
+      "argv": [
+        "/usr/bin/python3",
+        "/home/mdupont/zos-server/plugins/task-enricher/web/panel.py"
+      ],
+      "runs": "/home/mdupont/zos-server/plugins/task-enricher/web/panel.py",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/home/mdupont/zos-server/plugins/task-enricher/web/panel.py",
+      "build": "script"
+    },
+    {
+      "scope": "user",
+      "unit": "xdg-document-portal.service",
+      "pid": 2940006,
+      "exe": "/usr/libexec/xdg-document-portal",
+      "argv": [
+        "/usr/libexec/xdg-document-portal"
+      ],
+      "runs": "/usr/libexec/xdg-document-portal",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/usr/libexec/xdg-document-portal",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "user",
+      "unit": "xdg-permission-store.service",
+      "pid": 2940089,
+      "exe": "/usr/libexec/xdg-permission-store",
+      "argv": [
+        "/usr/libexec/xdg-permission-store"
+      ],
+      "runs": "/usr/libexec/xdg-permission-store",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "bin:/usr/libexec/xdg-permission-store",
+      "build": "prebuilt"
+    },
+    {
+      "scope": "user",
+      "unit": "zos-runner.service",
+      "pid": 384587,
+      "exe": "/usr/bin/bash",
+      "argv": [
+        "/bin/bash",
+        "/mnt/data3/actions-runner-zos/run.sh"
+      ],
+      "runs": "/mnt/data3/actions-runner-zos/run.sh",
+      "interpreter": null,
+      "runtime": null,
+      "repo": null,
+      "remote": null,
+      "source": "/mnt/data3/actions-runner-zos/run.sh",
+      "build": "script"
+    }
+  ]
+}

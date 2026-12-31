@@ -1,0 +1,82 @@
+# The nora configuration for the zos distribution.
+#
+# nora is the local artifact registry: one port that serves every package the
+# pipeline produces and every package the build needs, so a machine on this
+# network never has to reach the internet for something it already has.
+#
+# Where packages come from, in the order a build asks for them:
+#
+#   local   nora itself — raw artifacts published under dist/ by
+#           distribution/sync.sh, and crates already mirrored in. Nothing
+#           leaves the host.
+#   remote  [cargo].proxy below, Cloudflare-fronted crates.io, for any crate
+#           nora has not seen yet; nora pulls it through and keeps it, so the
+#           next request is local. Source tarballs come from the GitHub
+#           archive URLs in distribution/distribution.toml — public, so a
+#           GitHub-hosted runner that cannot reach nora can still build.
+#   build   nix builds only the derivations a build actually needs; a nix
+#           package already in the store is used as it stands.
+#
+# Installed to /srv/data1/nora/config/nora.toml inside the ci root (the unit's
+# NORA_CONFIG_PATH), which is /mnt/data3/ci-root/srv/data1/nora/config/nora.toml
+# from here. nora re-reads it on SIGHUP.
+#
+# Environment wins over this file: the unit sets NORA_HOST, NORA_PORT,
+# NORA_STORAGE_PATH, NORA_PUBLIC_URL and NORA_RATE_LIMIT_ENABLED, so those
+# values below are the defaults for a bare `nora serve`, not what the service
+# runs with.
+
+[server]
+host = "127.0.0.1"
+port = 4000
+
+[storage]
+mode = "local"
+# The path nora sees; the unit overrides it with NORA_STORAGE_PATH, which is
+# the same directory named from inside the ci root.
+path = "/srv/data1/nora/storage"
+
+[auth]
+enabled = false
+anonymous_read = true
+
+# ---------------------------------------------------------------------------
+# Cargo — the crates the Rust and WASM builds need.
+#
+# crates.io and its download CDN static.crates.io sit behind Cloudflare, so
+# this proxy is the Cloudflare source: a crate nora does not hold yet is
+# fetched from there once and then served from here forever. CI on a
+# GitHub-hosted runner cannot reach nora at all and goes straight to
+# static.crates.io instead (see ZOS_CRATE_REGISTRY in flake.nix); the
+# self-hosted runner and this host go through nora.
+# ---------------------------------------------------------------------------
+[cargo]
+enabled = true
+proxy = "https://crates.io"
+proxy_timeout = 60
+
+[docker]
+enabled = false
+
+[npm]
+enabled = true
+
+[pypi]
+enabled = true
+
+[registries]
+enable = ["cargo", "raw", "npm", "pypi"]
+
+# ---------------------------------------------------------------------------
+# Raw — the distribution itself: source tarballs, built binaries, the wasm
+# module, status pages. distribution/sync.sh puts them under dist/, the zos
+# bootstrap under zos-cli/<version>/.
+# ---------------------------------------------------------------------------
+[raw]
+enabled = true
+# Bigger than any single artifact we publish: the CLI closure export and the
+# source tarball of every tool in the manifest.
+max_file_size = 268435456
+
+[rate_limit]
+enabled = false
