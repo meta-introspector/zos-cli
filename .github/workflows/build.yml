@@ -358,6 +358,11 @@ jobs:
         with:
           name: zos-bootstrap-report-${{ github.sha }}
           path: build
+        # The artifact is missing exactly when the bootstrap job died before
+        # it could upload — a killed runner, a network split. That is the run
+        # the dashboard most needs to describe, so a missing report must fall
+        # through to the NO REPORT page rather than fail this job too.
+        continue-on-error: true
 
       - name: Publish the status page to nginx
         env:
