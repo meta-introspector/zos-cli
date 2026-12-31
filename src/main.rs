@@ -14462,6 +14462,12 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
     let source_path = build.join(format!("zos-cli-{version}-src.tar.gz"));
     publish_source_tarball(&dir, &source_path)?;
     let bin_out = build.join(format!("zos-{version}-x86_64-linux"));
+    // A previous run's binary is left behind read-only, and copy has to
+    // truncate it, so the second run would fail with EACCES. Unlinking needs
+    // only write permission on the directory, not on the file, so this works
+    // whatever mode the last run or an operator left there. CI never sees it
+    // because checkout cleans the workspace; a local re-run always does.
+    let _ = std::fs::remove_file(&bin_out);
     std::fs::copy(&binary, &bin_out)
         .map_err(|e| format!("copy {}: {e}", binary.display()))?;
 
@@ -14810,16 +14816,35 @@ fn publish_source_tarball(dir: &Path, dest: &Path) -> Result<Vec<u8>, String> {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("gzip: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&archive.stdout);
-    }
+    // gzip has to be read from and written to at the same time: feeding it
+    // the whole archive before collecting any output deadlocks once the
+    // compressed stream passes the 64KB pipe buffer, because gzip then stops
+    // reading its stdin, this write blocks, and `wait_with_output` — which
+    // is what would drain the output — never runs. The source tarball is
+    // ~300KB compressed, so that is not a corner case: it hangs every run.
+    // The write goes to its own thread while this one collects the output.
+    let mut stdin = child.stdin.take().ok_or("gzip: no stdin")?;
+    let payload = archive.stdout;
+    let writer = std::thread::spawn(move || {
+        let result = stdin.write_all(&payload);
+        // Closing is what tells gzip the input is finished; leaving the
+        // handle alive in the thread would have it wait for more forever.
+        drop(stdin);
+        result.map_err(|e| format!("gzip: {e}"))
+    });
     let gz = child.wait_with_output().map_err(|e| format!("gzip: {e}"))?;
+    // gzip's own failure first: a broken pipe shows up here as EPIPE, and
+    // reporting that instead of gzip's status would hide the real reason.
+    let wrote = writer
+        .join()
+        .map_err(|e| format!("gzip: writer: {e:?}"))?;
     if !gz.status.success() {
         return Err(format!(
             "gzip failed: {}",
             String::from_utf8_lossy(&gz.stderr).trim()
         ));
     }
+    wrote?;
     std::fs::write(dest, &gz.stdout).map_err(|e| format!("{}: {e}", dest.display()))?;
     Ok(gz.stdout)
 }
