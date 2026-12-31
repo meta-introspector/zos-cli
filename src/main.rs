@@ -16502,6 +16502,29 @@ fn escalate_one(finding: &Finding) -> Result<&'static str, String> {
         Some(&finding.area),
         None,
     )?;
+    // The generator's bare `# Task` heading is the title every listing reads,
+    // so a task filed this way would show up as "Task". Name it.
+    let system = live.join(&finding.id).join("SYSTEM.md");
+    if let Ok(text) = std::fs::read_to_string(&system) {
+        let named = text
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                if i == 0 && line.trim_end() == "# Task" {
+                    format!("# Task: {}", finding.title)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let named = if text.ends_with('\n') {
+            format!("{named}\n")
+        } else {
+            named
+        };
+        let _ = std::fs::write(&system, named);
+    }
     let notes = live.join(&finding.id).join("NOTES.md");
     let existing = std::fs::read_to_string(&notes)
         .unwrap_or_else(|_| format!("# notes — {}\n", finding.id));
