@@ -56,9 +56,29 @@ under `publish/three-phase/`. See `docs/THREE_PHASE_BOOTSTRAP.md` in freebuff2.
 ```bash
 nix build .#zos-cli
 ./result/bin/zos --help
+
+nix build .#zos-wasm
+cp "$(nix build .#zos-wasm --print-out-paths)/nora.wasm" cloudflare/static/nora.wasm
 ```
 
-The flake builds the `zos` binary with crane from the pinned `Cargo.lock`.
+The flake builds the `zos` binary with crane from the pinned `Cargo.lock`, and
+`nora.wasm` from `crates/nora-wasm` for `wasm32-unknown-unknown` with the same
+pinned rustc plus lld's `wasm-ld`. Both come from nora, the registry in
+`.cargo/config.toml`; terrars 0.1.13 is a registry dependency for the same
+reason — a path dependency on a checkout outside this repo cannot build in a
+clean checkout, a chroot, or a published crate.
+
+nora is this host's own LAN service (`solana.solfunmeme.com` resolves to
+`192.168.68.65`), so a machine outside this network cannot download from it.
+Build off-host with:
+
+```bash
+ZOS_CRATE_REGISTRY=crates-io nix build --impure .#zos-cli
+```
+
+which downloads from crates.io instead — the same index and the same bytes,
+checked by the sha256 that is already in `Cargo.lock`. The `--impure` flag is
+what lets nix read that variable.
 
 With a local Rust toolchain:
 
@@ -113,6 +133,45 @@ IPFS adds use `IPFS_URL/api/ipfs/add`; when that API is not running, the script
 falls back to raw-block PUT + pin on the pastebin IPFS node
 (`PASTEBIN_IPFS_API`, default `http://127.0.0.1:8090`, token
 `IPFS_WRITE_TOKEN`).
+
+## GitHub Actions: build from scratch, deploy the bootstrap
+
+`.github/workflows/build.yml` builds on GitHub-hosted runners and deploys on
+this host:
+
+| job | runner | does |
+| --- | --- | --- |
+| `rust` | `ubuntu-latest` | `nix build --impure .#zos-cli`, then `nix-store --export` of the binary's runtime closure into the artifact |
+| `wasm` | `ubuntu-latest` | `nix build --impure .#zos-wasm`, then the module's exports are compared with the checked-in `cloudflare/static/nora.wasm` |
+| `bootstrap` | self-hosted (`self-hosted`, `zos`) | imports the closure, publishes the wasm GitHub built, runs `zos bootstrap zos` |
+
+The two build jobs set `ZOS_CRATE_REGISTRY=crates-io` for the reason in
+[Build](#build): nora is only on this LAN. Everything else in the build is
+nix — same pinned nixpkgs, same crane, same `Cargo.lock`.
+
+The bootstrap job reads `IPFS_WRITE_TOKEN`, `CLOUDFLARE_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID` from repository secrets (`zos provision github` sets
+those from the SOPS registry) and points at the local nora and pastebin by
+default; override them with the repository variables `NORA_URL`,
+`NORA_PUBLIC_URL`, `IPFS_URL`, `PASTEBIN_IPFS_API`. The `deploy` input (a
+`workflow_dispatch` toggle, on by default) is what `--deploy` follows.
+
+Whatever the outcome, the job writes the dashboard page:
+
+```bash
+python3 scripts/bootstrap-status-page.py build/bootstrap.json \
+  --out /var/www/solana.solfunmeme.com/zos
+```
+
+`https://solana.solfunmeme.com/zos/` shows the version, the commit, every
+artifact with its CID and nora URL, any errors, and a link to the Actions
+run; it refreshes every 60 seconds. `status.json` beside it is the same
+report as JSON. A run that died before producing a report still writes the
+page, saying so.
+
+The runner is `zos-host-1`, installed under `/mnt/data3/actions-runner-zos`
+and run by the systemd user unit `zos-runner.service`
+(`systemctl --user status zos-runner`).
 
 ## Provision GitHub Actions secrets from SOPS
 

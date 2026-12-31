@@ -12,15 +12,21 @@
       let
         pkgs = import nixpkgs { inherit system; };
         craneLibOrig = crane.mkLib pkgs;
-        # Every crate comes from nora, the local registry, over HTTPS. Cargo.lock
-        # names the crates.io source, so point that source's downloads at the
-        # nora download endpoint; the sha256 in Cargo.lock still checks the bytes.
-        # The vendor/ directory stays out of git (the vendored crates are
-        # published to nora first).
+        # Every crate comes from a registry over HTTPS, and the sha256 in
+        # Cargo.lock checks the bytes. Which registry is a choice: nora is this
+        # host's own service, and solana.solfunmeme.com is a LAN name (public
+        # DNS answers 192.168.68.65), so only a machine on this network can
+        # reach it. A GitHub-hosted runner cannot, and sets
+        # ZOS_CRATE_REGISTRY=crates-io to download from crates.io instead —
+        # same index, same bytes, same checksums. The vendor/ directory stays
+        # out of git either way (the vendored crates are published to nora).
         craneLib = craneLibOrig.appendCrateRegistries [
           (craneLibOrig.registryFromDownloadUrl {
             indexUrl = "https://github.com/rust-lang/crates.io-index";
-            dl = "https://solana.solfunmeme.com/nora/cargo/api/v1/crates/{crate}/{version}/download";
+            dl =
+              if builtins.getEnv "ZOS_CRATE_REGISTRY" == "crates-io"
+              then "https://static.crates.io/crates/{crate}/{version}/download"
+              else "https://solana.solfunmeme.com/nora/cargo/api/v1/crates/{crate}/{version}/download";
           })
         ];
         # Keep .cargo/config.toml (local cargo points at nora) and vendor/ out of

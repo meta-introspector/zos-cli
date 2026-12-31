@@ -37,6 +37,11 @@ jobs:
     name: Rust (nix, native)
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      # nora is this host's LAN service (solana.solfunmeme.com resolves to
+      # 192.168.68.65), so a GitHub-hosted runner cannot download from it.
+      # crates.io serves the same bytes; Cargo.lock's checksums check them.
+      ZOS_CRATE_REGISTRY: crates-io
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -58,7 +63,8 @@ jobs:
       - name: Build the CLI from scratch
         run: |
           set -euo pipefail
-          nix build .#zos-cli --print-out-paths | tee /tmp/zos-cli.out
+          # --impure because the crate registry comes from ZOS_CRATE_REGISTRY.
+          nix build --impure .#zos-cli --print-out-paths | tee /tmp/zos-cli.out
 
       - name: Smoke test
         run: |
@@ -91,6 +97,9 @@ jobs:
     name: WASM (nix, wasm32)
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      # Same reason as the rust job: nora is on the LAN, crates.io is not.
+      ZOS_CRATE_REGISTRY: crates-io
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -112,7 +121,7 @@ jobs:
       - name: Build nora.wasm from scratch
         run: |
           set -euo pipefail
-          nix build .#zos-wasm --print-out-paths | tee /tmp/zos-wasm.out
+          nix build --impure .#zos-wasm --print-out-paths | tee /tmp/zos-wasm.out
 
       - name: Check the module and its ABI
         run: |
@@ -223,13 +232,25 @@ jobs:
 
       - name: zos bootstrap zos
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          mkdir -p build
           ARGS=(--dir . --binary build/ci/zos --json)
           if [ "$DEPLOY" = "true" ]; then ARGS+=(--deploy); fi
           echo "zos bootstrap zos ${ARGS[*]}"
-          zos_bootstrap="$(build/ci/zos bootstrap zos "${ARGS[@]}")"
-          printf '%s\n' "$zos_bootstrap" > build/bootstrap.json
-          python3 - <<'PY'
+
+          # Capture everything: --json only prints JSON when the run succeeded,
+          # and a failure still has to reach the status page as text.
+          set +e
+          OUT="$(build/ci/zos bootstrap zos "${ARGS[@]}" 2>build/bootstrap.err)"
+          CODE=$?
+          set -e
+          printf '%s\n' "$OUT" > build/bootstrap.out
+
+          NOTE=""
+          if printf '%s' "$OUT" | python3 -c 'import json,sys; json.load(sys.stdin)' \
+              >/dev/null 2>&1; then
+            printf '%s\n' "$OUT" > build/bootstrap.json
+            python3 - <<'PY'
           import json
           report = json.load(open("build/bootstrap.json"))
           print(f"version {report['version']} commit {report['commit'][:12]}"
@@ -242,6 +263,24 @@ jobs:
           if not report["ok"]:
               raise SystemExit("bootstrap reported errors")
           PY
+          else
+            CODE=${CODE:-1}
+            [ "$CODE" -eq 0 ] && CODE=1
+            NOTE="zos bootstrap zos exited ${CODE}: $(tail -c 400 build/bootstrap.err)"
+            printf '%s\n' "$NOTE" > build/note.txt
+            echo "$NOTE"
+            exit "$CODE"
+          fi
+
+      - name: Publish the status page to nginx
+        if: always()
+        run: |
+          set -euo pipefail
+          # A run that died before writing a report still gets a page saying
+          # so — the dashboard must show a failure, not go blank.
+          ARGS=(build/bootstrap.json --out /var/www/solana.solfunmeme.com/zos)
+          [ -f build/note.txt ] && ARGS+=(--note "$(cat build/note.txt)")
+          python3 scripts/bootstrap-status-page.py "${ARGS[@]}"
 
       - name: Write summary
         if: always()
