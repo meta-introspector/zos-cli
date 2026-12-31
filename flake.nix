@@ -47,6 +47,18 @@
           doCheck = false;
         };
         cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        # nora.wasm — the browser runtime the Worker serves at /nora.wasm.
+        # Same pinned toolchain as the native build, one target over: rustc
+        # from this nixpkgs ships the wasm32-unknown-unknown std, and lld
+        # provides wasm-ld (the repo's .cargo/config.toml is filtered out of
+        # the sandbox source, so the linker comes in as an env var). Its own
+        # dependency cache, because the target triple is not the native one.
+        wasmCommonArgs = commonArgs // {
+          cargoExtraArgs = "--locked -p nora-wasm --lib --target wasm32-unknown-unknown";
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER = "wasm-ld";
+          nativeBuildInputs = (commonArgs.nativeBuildInputs or []) ++ [ pkgs.lld ];
+        };
+        wasmArtifacts = craneLib.buildDepsOnly wasmCommonArgs;
       in
       {
         packages.zos-cli = craneLib.buildPackage (commonArgs // {
@@ -59,6 +71,23 @@
             license = licenses.agpl3Plus;
             mainProgram = "zos";
             platforms = platforms.linux;
+          };
+        });
+
+        packages.zos-wasm = craneLib.buildPackage (wasmCommonArgs // {
+          cargoArtifacts = wasmArtifacts;
+          pname = "nora-wasm";
+          version = "0.1.0";
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out
+            cp target/wasm32-unknown-unknown/release/nora_wasm.wasm $out/nora.wasm
+            runHook postInstall
+          '';
+          meta = with pkgs.lib; {
+            description = "NORA hash/pin operations as a browser wasm module";
+            license = licenses.agpl3Plus;
+            platforms = platforms.all;
           };
         });
 

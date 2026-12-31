@@ -894,6 +894,8 @@ dependencies = [
 [[package]]
 name = "terrars"
 version = "0.1.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05cc626b1908212d7722430f43ccb0c2e99e7117dcae19011b978aee095a70b1"
 dependencies = [
  "aargvark",
  "cargo_toml",

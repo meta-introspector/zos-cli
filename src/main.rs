@@ -14966,39 +14966,74 @@ fn publish_sops_extract(sops: &str, registry: &Path, age_key: &Path, field: &str
     Ok(value)
 }
 
+/// Cloudflare credentials handed over by the environment — the GitHub Actions
+/// path, where the SOPS registry and the age key do not exist. Both set and
+/// non-empty means "use these"; anything less falls through to the registry.
+fn cloudflare_env_creds() -> Option<(String, String)> {
+    let token = std::env::var("CLOUDFLARE_API_TOKEN").unwrap_or_default();
+    let account = std::env::var("CLOUDFLARE_ACCOUNT_ID").unwrap_or_default();
+    if token.trim().is_empty() || account.trim().is_empty() {
+        return None;
+    }
+    Some((token, account))
+}
+
+/// The wrangler binary: the nix profile first (this host), then PATH (a runner
+/// that installed it), then npx (a bare GitHub-hosted runner).
+fn find_wrangler() -> Result<PathBuf, String> {
+    let profile = home_dir().join(".nix-profile/bin/wrangler");
+    if profile.is_file() {
+        return Ok(profile);
+    }
+    if bootstrap_has_command("wrangler") {
+        return Ok(PathBuf::from("wrangler"));
+    }
+    if bootstrap_has_command("npx") {
+        return Ok(PathBuf::from("npx"));
+    }
+    Err("no wrangler: not in ~/.nix-profile, not on PATH, and npx is missing".to_string())
+}
+
 fn cmd_publish_worker(dir: &Path) -> Result<(), String> {
     let cf = dir.join("cloudflare");
     if !cf.join("wrangler.toml").is_file() {
         return Err(format!("no Worker config at {}", cf.join("wrangler.toml").display()));
     }
-    let registry = std::env::var("KANT_SOPS_REGISTRY")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/mnt/data1/kant/pastebin/.sops/registry.sops.yaml"));
-    if !registry.is_file() {
-        return Err(format!("no sops registry at {}", registry.display()));
-    }
-    let age_key = std::env::var("SOPS_AGE_KEY_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home_dir().join(".config/sops/age/keys.txt"));
-    if !age_key.is_file() {
-        return Err(format!("no sops age key at {}", age_key.display()));
-    }
-    let sops = std::process::Command::new("sops")
-        .arg("--version")
-        .output()
-        .map_err(|_| "sops is not on PATH; cannot read Cloudflare credentials".to_string())?;
-    if !sops.status.success() {
-        return Err("sops is not usable; cannot read Cloudflare credentials".to_string());
-    }
-    let wrangler = home_dir().join(".nix-profile/bin/wrangler");
-    let wrangler_bin: PathBuf = if wrangler.is_file() {
-        wrangler
-    } else {
-        PathBuf::from("wrangler")
+    let (token, account) = match cloudflare_env_creds() {
+        Some(creds) => creds,
+        None => {
+            let registry = std::env::var("KANT_SOPS_REGISTRY")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("/mnt/data1/kant/pastebin/.sops/registry.sops.yaml"));
+            if !registry.is_file() {
+                return Err(format!("no sops registry at {}", registry.display()));
+            }
+            let age_key = std::env::var("SOPS_AGE_KEY_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| home_dir().join(".config/sops/age/keys.txt"));
+            if !age_key.is_file() {
+                return Err(format!("no sops age key at {}", age_key.display()));
+            }
+            let sops = std::process::Command::new("sops")
+                .arg("--version")
+                .output()
+                .map_err(|_| "sops is not on PATH; cannot read Cloudflare credentials".to_string())?;
+            if !sops.status.success() {
+                return Err("sops is not usable; cannot read Cloudflare credentials".to_string());
+            }
+            (
+                publish_sops_extract("sops", &registry, &age_key, "api_token")?,
+                publish_sops_extract("sops", &registry, &age_key, "account_id")?,
+            )
+        }
     };
-    let token = publish_sops_extract("sops", &registry, &age_key, "api_token")?;
-    let account = publish_sops_extract("sops", &registry, &age_key, "account_id")?;
-    let out = std::process::Command::new(&wrangler_bin)
+    let wrangler_bin = find_wrangler()?;
+    let mut cmd = std::process::Command::new(&wrangler_bin);
+    // npx is not wrangler: `npx wrangler deploy …`, never `npx deploy …`.
+    if wrangler_bin.file_name().and_then(|s| s.to_str()) == Some("npx") {
+        cmd.args(["--yes", "wrangler"]);
+    }
+    let out = cmd
         .args(["deploy", "--config", "wrangler.toml"])
         .current_dir(&cf)
         .env("CLOUDFLARE_API_TOKEN", token)

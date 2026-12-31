@@ -1,37 +1,261 @@
-name: Build zos-cli
+name: zos from scratch
+
+# Build everything on GitHub, hand the results to the self-hosted runner.
+#
+#   rust   nix build .#zos-cli  — the CLI, on a GitHub-hosted runner
+#   wasm   nix build .#zos-wasm — nora.wasm, the browser runtime
+#   bootstrap  `zos bootstrap zos` on the self-hosted runner (labels
+#              self-hosted + zos): source tarball, binary and wasm to nora raw
+#              and IPFS, the crate to nora's cargo index, the Worker assets
+#              staged and every URL verified; with `deploy`, the Worker itself.
+#
+# The CLI's runtime closure travels with the artifact (nix-store --export),
+# because a nix-built binary is linked against store paths that only exist
+# once the closure has been imported — the deploy job must not rebuild what
+# GitHub already built.
 
 on:
   push:
     branches: [main, master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Deploy the Cloudflare Worker (`zos bootstrap zos --deploy`)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: zos-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
+  rust:
+    name: Rust (nix, native)
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout
-        uses: meta-introspector/checkout@v4
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/dotnet \
+            /opt/az /usr/lib/jvm 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
 
       - name: Install Nix
         uses: meta-introspector/install-nix-action@v26
         with:
           nix_path: nixpkgs=channel:nixos-unstable
 
-      - name: Build
-        run: nix build .#zos-cli --print-out-paths | tee /tmp/out-path
+      - name: Build the CLI from scratch
+        run: |
+          set -euo pipefail
+          nix build .#zos-cli --print-out-paths | tee /tmp/zos-cli.out
 
       - name: Smoke test
         run: |
-          ./result/bin/zos --help | head -5
-          ./result/bin/zos provision --help 2>/dev/null || true
+          set -euo pipefail
+          OUT=$(cat /tmp/zos-cli.out)
+          "$OUT/bin/zos" --help | head -5
+          "$OUT/bin/zos" --version
 
-      - name: Upload binary
-        uses: meta-introspector/upload-artifact@v4
+      - name: Stage the binary and its runtime closure
+        run: |
+          set -euo pipefail
+          OUT=$(readlink -f "$(cat /tmp/zos-cli.out)")
+          mkdir -p dist
+          cp "$OUT/bin/zos" dist/zos
+          # The closure, so the self-hosted runner can import this exact build
+          # instead of rebuilding it.
+          nix-store --export $(nix-store -qR "$OUT") | gzip -1 > dist/zos-closure.nar.gz
+          sha256sum dist/zos dist/zos-closure.nar.gz | tee dist/SHA256SUMS
+          echo "closure: $(du -h dist/zos-closure.nar.gz | cut -f1), binary: $(du -h dist/zos | cut -f1)"
+
+      - name: Upload the CLI
+        uses: actions/upload-artifact@v4
         with:
-          name: zos-cli-${{ github.sha }}
-          path: result/bin/zos
+          name: zos-rust-${{ github.sha }}
+          path: dist/
           if-no-files-found: error
+          retention-days: 7
+
+  wasm:
+    name: WASM (nix, wasm32)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /opt/hostedtoolcache /usr/local/.ghcup /usr/local/share/dotnet \
+            /opt/az /usr/lib/jvm 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install Nix
+        uses: meta-introspector/install-nix-action@v26
+        with:
+          nix_path: nixpkgs=channel:nixos-unstable
+
+      - name: Build nora.wasm from scratch
+        run: |
+          set -euo pipefail
+          nix build .#zos-wasm --print-out-paths | tee /tmp/zos-wasm.out
+
+      - name: Check the module and its ABI
+        run: |
+          set -euo pipefail
+          WOUT=$(cat /tmp/zos-wasm.out)
+          test -s "$WOUT/nora.wasm"
+          python3 - "$WOUT/nora.wasm" cloudflare/static/nora.wasm <<'PY'
+          import sys
+
+          def exports(path):
+              data = open(path, "rb").read()
+              assert data[:4] == b"\x00asm", f"{path}: not a wasm module"
+
+              def uleb(i):
+                  value = shift = 0
+                  while True:
+                      byte = data[i]
+                      i += 1
+                      value |= (byte & 0x7F) << shift
+                      shift += 7
+                      if not byte & 0x80:
+                          return value, i
+
+              i = 8
+              while i < len(data):
+                  section, i = data[i], i + 1
+                  size, i = uleb(i)
+                  end = i + size
+                  if section == 7:
+                      count, i = uleb(i)
+                      names = []
+                      for _ in range(count):
+                          length, i = uleb(i)
+                          names.append(data[i:i + length].decode())
+                          i += length + 1  # name + export kind
+                          _, i = uleb(i)   # export index
+                      return sorted(names)
+                  i = end
+              raise SystemExit(f"{path}: no export section")
+
+          built, checked_in = exports(sys.argv[1]), exports(sys.argv[2])
+          if built != checked_in:
+              raise SystemExit(
+                  f"ABI drift\n  built:       {built}\n  checked in: {checked_in}")
+          print(f"exports ({len(built)}): {', '.join(built)}")
+          PY
+          echo "built: $(stat -c%s "$WOUT/nora.wasm") bytes, checked in: $(stat -c%s cloudflare/static/nora.wasm) bytes"
+
+      - name: Stage the module
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "$(cat /tmp/zos-wasm.out)/nora.wasm" dist/nora.wasm
+          sha256sum dist/nora.wasm | tee dist/SHA256SUMS
+
+      - name: Upload the wasm
+        uses: actions/upload-artifact@v4
+        with:
+          name: zos-wasm-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  bootstrap:
+    name: zos bootstrap zos (self-hosted)
+    needs: [rust, wasm]
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted, zos]
+    timeout-minutes: 90
+    env:
+      # Dispatch decides; a push to main deploys, a PR never reaches this job.
+      DEPLOY: ${{ (github.event_name == 'workflow_dispatch' && !inputs.deploy) && 'false' || 'true' }}
+      # Local services on the build host: nora, the pastebin's block API and
+      # its IPFS node. Override with repository variables to point elsewhere.
+      NORA_URL: ${{ vars.NORA_URL || 'http://127.0.0.1:4000' }}
+      NORA_PUBLIC: ${{ vars.NORA_PUBLIC_URL || 'https://solana.solfunmeme.com/nora' }}
+      IPFS_URL: ${{ vars.IPFS_URL || 'http://127.0.0.1:8094' }}
+      PASTEBIN_IPFS_API: ${{ vars.PASTEBIN_IPFS_API || 'http://127.0.0.1:8090' }}
+      IPFS_WRITE_TOKEN: ${{ secrets.IPFS_WRITE_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download the builds
+        uses: actions/download-artifact@v4
+        with:
+          name: zos-rust-${{ github.sha }}
+          path: build/ci
+
+      - name: Download the wasm
+        uses: actions/download-artifact@v4
+        with:
+          name: zos-wasm-${{ github.sha }}
+          path: build/ci
+
+      - name: Import the CLI's runtime closure
+        run: |
+          set -euo pipefail
+          gunzip -c build/ci/zos-closure.nar.gz | nix-store --import
+          build/ci/zos --help | head -3
+
+      - name: Publish the wasm GitHub built, not the checked-in copy
+        run: |
+          set -euo pipefail
+          install -m 0644 build/ci/nora.wasm cloudflare/static/nora.wasm
+
+      - name: zos bootstrap zos
+        run: |
+          set -euo pipefail
+          ARGS=(--dir . --binary build/ci/zos --json)
+          if [ "$DEPLOY" = "true" ]; then ARGS+=(--deploy); fi
+          echo "zos bootstrap zos ${ARGS[*]}"
+          zos_bootstrap="$(build/ci/zos bootstrap zos "${ARGS[@]}")"
+          printf '%s\n' "$zos_bootstrap" > build/bootstrap.json
+          python3 - <<'PY'
+          import json
+          report = json.load(open("build/bootstrap.json"))
+          print(f"version {report['version']} commit {report['commit'][:12]}"
+                f" dirty={report['dirty']} published={report['published']}"
+                f" deployed={report['deployed']} checked={report['checked']}")
+          for entry in report["files"]:
+              print(f"  {entry['role']:12} {entry['name']:32} cid {entry['cid']}")
+          for error in report["errors"]:
+              print(f"  error: {error}")
+          if not report["ok"]:
+              raise SystemExit("bootstrap reported errors")
+          PY
+
+      - name: Write summary
+        if: always()
+        run: |
+          {
+            echo "## zos from scratch"
+            echo ""
+            echo "- \`nix build .#zos-cli\` and \`nix build .#zos-wasm\` on a GitHub-hosted runner."
+            echo "- \`zos bootstrap zos\` on the self-hosted runner, deploy: \`$DEPLOY\`."
+            if [ -f build/bootstrap.json ]; then
+              echo ""
+              echo '```json'
+              head -c 4000 build/bootstrap.json
+              echo ""
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
