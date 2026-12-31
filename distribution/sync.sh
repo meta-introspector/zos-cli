@@ -4,6 +4,7 @@
 #   distribution/sync.sh list [PATTERN]      what the distribution contains
 #   distribution/sync.sh fetch [PATTERN]     get each tool's source
 #   distribution/sync.sh build [PATTERN]     build the fetched sources that need it
+#   distribution/sync.sh crates [LOCKFILE]   pull this repo's crates into nora
 #   distribution/sync.sh publish [PATTERN]   put sources and builds into nora
 #   distribution/sync.sh all [PATTERN]       fetch, then build, then publish
 #
@@ -237,12 +238,44 @@ cmd_publish() {
   [ "$failed" -eq 0 ]
 }
 
-usage() { sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+# The crates this repository needs, pulled into nora through its cargo proxy
+# (Cloudflare-fronted crates.io). nora keeps whatever it fetches, so this is
+# the one place a crate has to come from the internet: after it, and after
+# `nora mirror cargo` has run for any other repo, every build on this network
+# is served locally. Only the crates in the lockfile are fetched — the ones
+# needed, not the registry.
+cmd_crates() {
+  local lockfile="${1:-Cargo.lock}"
+  if [ ! -f "$lockfile" ]; then
+    echo "no $lockfile — pass one, or run this from the repository root" >&2
+    return 1
+  fi
+  if ! have_nora; then
+    echo "nora unreachable at $NORA_URL — crates come from nora or not at all" >&2
+    return 1
+  fi
+
+  local nora_bin
+  nora_bin="$(command -v nora || true)"
+  if [ -z "$nora_bin" ]; then
+    # The registry runs out of the ci root's store, not off PATH.
+    nora_bin="$(ls -d /mnt/data3/ci-root/nix/store/*/bin/nora 2>/dev/null | head -n 1)"
+  fi
+  if [ -z "$nora_bin" ]; then
+    echo "the nora binary is not installed here — install nora to mirror crates" >&2
+    return 1
+  fi
+
+  "$nora_bin" mirror cargo --lockfile "$lockfile" --registry "$NORA_URL"
+}
+
+usage() { sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 case "${1:-list}" in
   list)    cmd_list "${2:-}";;
   fetch)   cmd_fetch "${2:-}";;
   build)   cmd_build "${2:-}";;
+  crates)  cmd_crates "${2:-}";;
   publish) cmd_publish "${2:-}";;
   all)     cmd_fetch "${2:-}" && cmd_build "${2:-}" && cmd_publish "${2:-}";;
   -h|--help|help) usage;;

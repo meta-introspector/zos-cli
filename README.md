@@ -253,6 +253,7 @@ python3 distribution/scan.py     # re-scan the running host
 distribution/sync.sh list        # what the distribution contains
 distribution/sync.sh fetch [re]  # get a tool's source
 distribution/sync.sh build  [re] # build the ones that need building
+distribution/sync.sh crates      # pull this repo's crates into nora
 distribution/sync.sh publish     # push sources into nora for the next machine
 ```
 
@@ -278,6 +279,12 @@ Building happens only where there is something to build: a nix package already
 in the store is used as it stands, a cargo source is built once, and something
 that runs from a script needs no build at all. Nothing is rebuilt that a
 machine already has.
+
+`sync.sh crates` runs `nora mirror cargo --lockfile Cargo.lock`: it pulls
+exactly the crates this repository needs — not the registry — through nora's
+cargo proxy, the Cloudflare-fronted crates.io, and leaves them in nora. That
+is the one time a crate has to come from the internet; afterwards every build
+on this network is served locally.
 
 `nora/nora.toml` is the nora configuration, installed at the unit's
 `NORA_CONFIG_PATH` (`/mnt/data3/ci-root/srv/data1/nora/config/nora.toml`) and
