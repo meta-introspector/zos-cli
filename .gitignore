@@ -13,3 +13,6 @@ vendor/
 
 # Fetched source archives for distribution/sync.sh
 /distribution/cache/
+
+# importlib leaves this behind when the status page script is tested
+__pycache__/
