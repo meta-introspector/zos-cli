@@ -68,40 +68,52 @@ def env(name: str, default: str = "") -> str:
 
 def build_page(report: dict | None, run: dict, note: str) -> str:
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    # Every value below is escaped where it is built, and the meta table no
+    # longer escapes on the way out: the badge and the log link are markup,
+    # and escaping the whole cell rendered them as literal text on the page.
+    esc = html.escape
     if report is None:
-        badge, headline = '<span class="badge bad">NO REPORT</span>', note
+        badge = '<span class="badge bad">NO REPORT</span>'
+        # A note now carries the step's stdout and stderr tails, so its
+        # newlines have to become line breaks rather than collapse.
+        headline = esc(note).replace("\n", "<br>")
     elif report.get("ok"):
         badge = '<span class="badge ok">OK</span>'
         headline = (
-            f"published {html.escape(str(report.get('version', '?')))} "
-            f"{str(report.get('commit', ''))[:12]}"
+            f"published {esc(str(report.get('version', '?')))} "
+            f"{esc(str(report.get('commit', ''))[:12])}"
         )
     else:
         badge = '<span class="badge bad">ERRORS</span>'
-        headline = f"{len(report.get('errors', []))} error(s), report not ok"
+        headline = esc(
+            f"{len(report.get('errors', []))} error(s), report not ok"
+        )
 
     rows = [
         ("status", f"{badge} {headline}"),
-        ("generated", now),
-        ("repository", run["repository"]),
-        ("run", f'{run["run"]} (<a href="{run["url"]}">log</a>)'),
-        ("commit", run["commit"]),
-        ("ref", run["ref"]),
+        ("generated", esc(now)),
+        ("repository", esc(str(run["repository"]))),
+        (
+            "run",
+            f'{esc(str(run["run"]))} '
+            f'(<a href="{esc(str(run["url"]), quote=True)}">log</a>)',
+        ),
+        ("commit", esc(str(run["commit"]))),
+        ("ref", esc(str(run["ref"]))),
     ]
     if report:
         rows += [
-            ("version", str(report.get("version", "-"))),
-            ("commit", str(report.get("commit", "-"))),
+            ("version", esc(str(report.get("version", "-")))),
+            ("commit", esc(str(report.get("commit", "-")))),
             ("dirty", "yes" if report.get("dirty") else "no"),
-            ("binary", str(report.get("binary", "-"))),
+            ("binary", esc(str(report.get("binary", "-")))),
             ("published", "yes" if report.get("published") else "no"),
             ("deployed", "yes" if report.get("deployed") else "no"),
-            ("checked", str(report.get("checked", 0))),
+            ("checked", esc(str(report.get("checked", 0)))),
         ]
 
     meta = "".join(
-        f"<tr><th>{html.escape(k)}</th><td>{html.escape(v)}</td></tr>"
-        for k, v in rows
+        f"<tr><th>{esc(k)}</th><td>{v}</td></tr>" for k, v in rows
     )
 
     files = ""
@@ -168,7 +180,7 @@ def build_page(report: dict | None, run: dict, note: str) -> str:
 {files}{cargo}{errors}
 <footer>refreshes every 60s · page written by
 <code>scripts/bootstrap-status-page.py</code> ·
-<a href="{WORKER}/">worker</a> · <a href="{run["url"]}">actions</a></footer>
+<a href="{WORKER}/">worker</a> · <a href="{esc(str(run["url"]), quote=True)}">actions</a></footer>
 </body></html>
 """
 
