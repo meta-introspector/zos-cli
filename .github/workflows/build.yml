@@ -2,12 +2,17 @@ name: zos from scratch
 
 # Build everything on GitHub, hand the results to the self-hosted runner.
 #
-#   rust   nix build .#zos-cli  — the CLI, on a GitHub-hosted runner
-#   wasm   nix build .#zos-wasm — nora.wasm, the browser runtime
+#   rust   nix build --impure .#zos-cli — the CLI, on a GitHub-hosted runner
+#   wasm   nix build --impure .#zos-wasm — nora.wasm, the browser runtime
 #   bootstrap  `zos bootstrap zos` on the self-hosted runner (labels
 #              self-hosted + zos): source tarball, binary and wasm to nora raw
 #              and IPFS, the crate to nora's cargo index, the Worker assets
 #              staged and every URL verified; with `deploy`, the Worker itself.
+#   status the dashboard page at /zos/, written whatever the other three did
+#
+# --impure is because the crate registry comes from ZOS_CRATE_REGISTRY:
+# nora is this host's LAN service and unreachable from GitHub, so the build
+# jobs download the same crates from crates.io instead.
 #
 # The CLI's runtime closure travels with the artifact (nix-store --export),
 # because a nix-built binary is linked against store paths that only exist
@@ -223,7 +228,11 @@ jobs:
         run: |
           set -euo pipefail
           gunzip -c build/ci/zos-closure.nar.gz | nix-store --import
+          # Artifacts come back as 0644: upload-artifact does not keep the
+          # executable bit, so the binary we are about to run needs it back.
+          chmod 0755 build/ci/zos
           build/ci/zos --help | head -3
+          build/ci/zos --version
 
       - name: Publish the wasm GitHub built, not the checked-in copy
         run: |
@@ -282,6 +291,17 @@ jobs:
           [ -f build/note.txt ] && ARGS+=(--note "$(cat build/note.txt)")
           python3 scripts/bootstrap-status-page.py "${ARGS[@]}"
 
+      - name: Upload the report for the status job
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zos-bootstrap-report-${{ github.sha }}
+          path: |
+            build/bootstrap.json
+            build/note.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Write summary
         if: always()
         run: |
@@ -298,3 +318,42 @@ jobs:
               echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  status:
+    # The dashboard is written at the end of every run, whatever happened:
+    # the bootstrap job's own report when it produced one, otherwise the fate
+    # of the three jobs, so a red build shows up instead of leaving the last
+    # good run on the page.
+    name: Status page
+    needs: [rust, wasm, bootstrap]
+    if: always()
+    runs-on: [self-hosted, zos]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download the report, if the bootstrap produced one
+        uses: actions/download-artifact@v4
+        with:
+          name: zos-bootstrap-report-${{ github.sha }}
+          path: build
+          if-no-files-found: ignore
+
+      - name: Publish the status page to nginx
+        env:
+          RUST_RESULT: ${{ needs.rust.result }}
+          WASM_RESULT: ${{ needs.wasm.result }}
+          BOOTSTRAP_RESULT: ${{ needs.bootstrap.result }}
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          if [ -f build/bootstrap.json ]; then
+            ARGS=(build/bootstrap.json)
+          else
+            NOTE="no bootstrap report — rust: $RUST_RESULT, wasm: $WASM_RESULT, bootstrap: $BOOTSTRAP_RESULT"
+            printf '%s\n' "$NOTE" > build/note.txt
+            ARGS=(build/missing.json --note "$NOTE")
+          fi
+          python3 scripts/bootstrap-status-page.py "${ARGS[@]}" \
+            --out /var/www/solana.solfunmeme.com/zos
