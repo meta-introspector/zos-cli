@@ -45,6 +45,9 @@
 
 mod chroot_stack;
 mod pipeline;
+mod plugin_dispatch;
+mod plugin_repo;
+mod plugin_trust;
 mod zkperf_iso;
 mod zkperf_witness;
 mod zos_plugins;
@@ -121,7 +124,7 @@ fn registry_path() -> PathBuf {
 }
 
 /// One registry entry: what `discover-plugins.sh` copies out of a manifest.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     #[serde(default)]
     name: String,
@@ -139,6 +142,21 @@ struct Entry {
     binary: String,
     #[serde(default)]
     integration: BTreeMap<String, Value>,
+    /// The commands this plugin owns (`zos <command>` reaches it), as
+    /// discovery copied them. `None` is a registry discovery has not
+    /// rewritten yet: the manifest is then the source, and `Some` — even
+    /// empty — means the registry has already answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commands: Option<BTreeMap<String, String>>,
+    /// A site plugin's invoke URL. Same `None`/`Some` rule as `commands`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+    /// The read-only commands a site declares beyond the verb heuristic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    readonly: Option<Vec<String>>,
+    /// Which repository discovery found this plugin in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    repo: String,
 }
 
 fn default_kind() -> String {
@@ -193,6 +211,85 @@ impl Entry {
             .map(|c| c.to_string())
             .unwrap_or_else(|| "{}".to_string())
     }
+
+    /// The commands this plugin owns: `zos <command>` reaches it. The
+    /// registry answers when discovery wrote the field; a registry that has
+    /// not been rewritten yet reads the manifest, where they are declared.
+    fn declared_commands(&self) -> BTreeMap<String, String> {
+        match &self.commands {
+            Some(commands) => commands.clone(),
+            None => self
+                .manifest_json()
+                .map(|manifest| manifest_commands(&manifest))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// A site plugin's invoke URL, with the same registry-or-manifest rule.
+    fn declared_endpoint(&self) -> String {
+        match &self.endpoint {
+            Some(endpoint) => endpoint.clone(),
+            None => self
+                .manifest_json()
+                .map(|manifest| {
+                    manifest
+                        .get("endpoint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The commands a site declares read-only, beyond the verb heuristic.
+    fn declared_readonly(&self) -> Vec<String> {
+        match &self.readonly {
+            Some(list) => list.clone(),
+            None => manifest_readonly(&self.manifest_json().unwrap_or(Value::Null)),
+        }
+    }
+}
+
+/// The `commands` object of a manifest: command name → the shell line (or
+/// plugin hint) that runs it. An array of names is accepted too, where each
+/// name is its own line.
+fn manifest_commands(manifest: &Value) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    match manifest.get("commands") {
+        Some(Value::Object(map)) => {
+            for (name, line) in map {
+                if let Some(line) = line.as_str() {
+                    out.insert(name.clone(), line.to_string());
+                }
+            }
+        }
+        Some(Value::Array(names)) => {
+            for name in names {
+                if let Some(name) = name.as_str() {
+                    out.insert(name.to_string(), name.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The `readonly` array of a manifest: commands a site may answer while it
+/// is still untrusted.
+fn manifest_readonly(manifest: &Value) -> Vec<String> {
+    manifest
+        .get("readonly")
+        .and_then(Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Extra plugin sources, merged after the main registry. Each item is a
@@ -246,6 +343,16 @@ fn entry_from_manifest(manifest_path: &Path) -> Result<Entry, String> {
         manifest: manifest_path.display().to_string(),
         binary: value.get("binary").and_then(Value::as_str).unwrap_or("").to_string(),
         integration,
+        commands: Some(manifest_commands(&value)),
+        endpoint: Some(
+            value
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ),
+        readonly: Some(manifest_readonly(&value)),
+        repo: String::new(),
     })
 }
 
@@ -282,22 +389,53 @@ fn entries_from_extra(path: &Path) -> Result<Vec<Entry>, String> {
             }
         }
     }
+    if !out.is_empty() {
+        return Ok(out);
+    }
+    // A repository of plugin directories: `<repo>/<plugin>/manifest.json`.
+    if let Ok(entries) = std::fs::read_dir(path) {
+        let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        dirs.sort();
+        for dir in dirs {
+            let manifest = dir.join("manifest.json");
+            if manifest.is_file() {
+                out.push(entry_from_manifest(&manifest)?);
+            }
+        }
+    }
     if out.is_empty() {
         return Err(format!("{}: no plugin registry or plugin manifests", path.display()));
     }
     Ok(out)
 }
 
-fn load_registry() -> Result<Vec<Entry>, String> {
+/// The main registry file alone: what discovery wrote, nothing else.
+fn load_registry_main() -> Result<Vec<Entry>, String> {
     let path = registry_path();
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("registry {}: {e}", path.display()))?;
     let value: Value = serde_json::from_str(&text)
         .map_err(|e| format!("registry {}: {e}", path.display()))?;
-    let mut entries = parse_registry_value(value, &path)?;
+    parse_registry_value(value, &path)
+}
+
+fn load_registry() -> Result<Vec<Entry>, String> {
+    let mut entries = load_registry_main()?;
+    // The env extras are explicit: a broken one is an error the caller
+    // should see.
     for extra in extra_registry_paths() {
         let extra_entries = entries_from_extra(&extra)?;
         for entry in extra_entries {
+            if !entry.name.is_empty() && !entries.iter().any(|e| e.name == entry.name) {
+                entries.push(entry);
+            }
+        }
+    }
+    // Registered repositories (`zos plugin repo add`) are config, not
+    // intent for this run: one that has rotted is skipped with a warning
+    // so the rest of the registry keeps loading.
+    for (name, path) in plugin_repo::registered() {
+        for entry in plugin_repo::scan(&name, &path) {
             if !entry.name.is_empty() && !entries.iter().any(|e| e.name == entry.name) {
                 entries.push(entry);
             }
@@ -9481,6 +9619,10 @@ fn cmd_eval_post(target: &str, name: Option<&str>) -> Result<(), String> {
         manifest: manifest_path.display().to_string(),
         binary: object_path.display().to_string(),
         integration: BTreeMap::new(),
+        commands: None,
+        endpoint: None,
+        readonly: None,
+        repo: String::new(),
     };
     let about_answer = invoke_binary(&entry, "about", "{}")?;
     let eval_answer = invoke_binary(&entry, "eval", "{}")?;
@@ -17115,7 +17257,7 @@ fn cmd_recent(rest: &[String], as_json: bool) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "\
+    let mut text = "\
 zos — the command-line driver for the plugin registry
 
   zos list [--json]                  every plugin, its type, its binary, its drivers
@@ -17568,7 +17710,11 @@ The nora registry that `zos export nora` reads is $ZOS_NORA_URL, else
 http://127.0.0.1:4000. Exports are appended to $ZOS_EXPORT_DIR/exports.jsonl
 (else ~/zos-server/exports), and downloaded packages are cached under
 $ZOS_EXPORT_DIR/cache."
-        .to_string()
+        .to_string();
+    // What the plugins claim belongs in the help: a command the binary
+    // does not have is discoverable from the same page as the ones it does.
+    text.push_str(&plugin_dispatch::help_section());
+    text
 }
 
 extern "C" {
@@ -21537,13 +21683,49 @@ fn main() {
                 }
             }
             "plugin" => {
-                let value_flags = ["--body", "--file", "--id"];
+                let value_flags = ["--body", "--file", "--id", "--name"];
                 let words = positional_args(rest, &value_flags);
                 let sub = words.first().map(String::as_str).ok_or(
-                    "zos plugin <list|get|call|new|load> [args]\n\n  zos plugin list [--json]                  every plugin the host loaded\n  zos plugin get <name> <paste-id>          the card the page would splice in\n  zos plugin call <name> <action> [json]    press a button in the card, as this\n                                            account (--id PASTE, --body TEXT|-)\n                                            '-' is the paste when the action\n                                            reads none\n  zos plugin new <name> [--dir DIR] [--description TEXT] [--ops a,b] [--build] [--json]\n                                            scaffold a new Rust zos plugin (cdylib)\n                                            by prompting for any missing args\n  zos plugin load <paste>                   load a plugin from a paste's ```plugin block",
+                    "zos plugin <list|get|call|new|load|repo|discover|trust|untrust> [args]\n\n  zos plugin list [--json]                  every plugin the host loaded\n  zos plugin get <name> <paste-id>          the card the page would splice in\n  zos plugin call <name> <action> [json]    press a button in the card, as this\n                                            account (--id PASTE, --body TEXT|-)\n                                            '-' is the paste when the action\n                                            reads none\n  zos plugin new <name> [--dir DIR] [--description TEXT] [--ops a,b] [--build] [--json]\n                                            scaffold a new Rust zos plugin (cdylib)\n                                            by prompting for any missing args\n  zos plugin load <paste>                   load a plugin from a paste's ```plugin block\n  zos plugin repo add <path|git-url> [--name N]\n                                            register a plugin source; a git URL is\n                                            cloned, and the source loads at once\n  zos plugin repo list [--json]             the registered sources\n  zos plugin repo remove <name>             forget a source\n  zos plugin repo update [name]             git pull the cloned sources\n  zos plugin discover [--json] [--write]    scan every source and report; --write\n                                            bakes the merge into the registry file\n  zos plugin trust [--json]                 the trust ledger: every site, its state\n  zos plugin trust <name> [--force]          grant a proven site `trusted`\n  zos plugin untrust <name> [--reset]        revoke the grant (--reset: forget the score)",
                 )?;
                 match sub {
                     "list" => cmd_plugin_list(as_json),
+                    "repo" => {
+                        let repo_sub = words.get(1).map(String::as_str).ok_or(
+                            "zos plugin repo <add|list|remove|update> [args]",
+                        )?;
+                        match repo_sub {
+                            "add" => {
+                                let source = words
+                                    .get(2)
+                                    .ok_or("zos plugin repo add <path|git-url> [--name N]")?;
+                                plugin_repo::cmd_add(source, opt(rest, "--name"), as_json)
+                            }
+                            "list" => plugin_repo::cmd_list(as_json),
+                            "remove" => {
+                                let name = words
+                                    .get(2)
+                                    .ok_or("zos plugin repo remove <name>")?;
+                                plugin_repo::cmd_remove(name, as_json)
+                            }
+                            "update" => plugin_repo::cmd_update(
+                                words.get(2).map(String::as_str),
+                                as_json,
+                            ),
+                            other => Err(format!(
+                                "unknown 'zos plugin repo {other}'\n\n  add, list, remove, update"
+                            )),
+                        }
+                    }
+                    "discover" => plugin_repo::discover(flag(rest, "--write"), as_json),
+                    "trust" => match words.get(1).map(String::as_str) {
+                        None => plugin_trust::list(as_json),
+                        Some(name) => plugin_trust::grant(name, flag(rest, "--force"), as_json),
+                    },
+                    "untrust" => {
+                        let name = words.get(1).ok_or("zos plugin untrust <name> [--reset]")?;
+                        plugin_trust::revoke(name, flag(rest, "--reset"), as_json)
+                    }
                     "new" => cmd_plugin_new(
                         words.get(1).map(String::as_str),
                         opt(rest, "--dir"),
@@ -21583,7 +21765,7 @@ fn main() {
                         cmd_plugin_load(paste)
                     }
                     other => Err(format!(
-                        "unknown 'zos plugin {other}'\n\n  list, get, call, new, load"
+                        "unknown 'zos plugin {other}'\n\n  list, get, call, new, load, repo, discover, trust, untrust"
                     )),
                 }
             }
@@ -21953,7 +22135,10 @@ fn main() {
                     ),
                 }
             }
-            other => Err(format!("unknown command '{other}'\n\n{}", usage())),
+            // A command no built-in arm claimed goes to the registry: the
+            // plugin that declares it runs it (shell line, shared object,
+            // or — trust-gated — a website).
+            other => plugin_dispatch::dispatch(other, rest, as_json),
         }
     })();
 
