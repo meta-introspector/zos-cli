@@ -50,6 +50,8 @@ mod zkperf_witness;
 mod zos_plugins;
 
 use std::collections::BTreeMap;
+use zos_bootstrap::nora_index_path;
+use zos_bootstrap::{archive_raw_cid, sha256_hex};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::path::{Path, PathBuf};
@@ -3694,7 +3696,6 @@ fn paste_post(
         .map_err(|e| format!("the pastebin did not answer JSON: {e}: {answer}"))
 }
 
-
 // ---------------------------------------------------------------------------
 // proof — attach, read and verify a `kant-proof/1` reproducible proof
 // ---------------------------------------------------------------------------
@@ -3757,7 +3758,6 @@ fn cmd_proof_attach(id: &str, body: &str) -> Result<(), String> {
     println!("{}", serde_json::to_string_pretty(&value).unwrap());
     Ok(())
 }
-
 
 /// `zos proof extract <post-id> [--dir DIR]` — write every code file the proof
 /// carries. All paths are relative and may not climb out of DIR.
@@ -4989,82 +4989,6 @@ fn unix_stamp() -> u64 {
 /// a hash it cannot compute is a hash it cannot check. Two callers need it: the
 /// `.crate` a nora download claims (the index carries `cksum`) and every source
 /// file in an export, so a record can still be verified after it travels.
-fn sha256_hex(bytes: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (bytes.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(bytes.len() + 72);
-    msg.extend_from_slice(bytes);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d) = (h[0], h[1], h[2], h[3]);
-        let (mut e, mut f, mut g, mut hh) = (h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    h.iter().map(|v| format!("{v:08x}")).collect()
-}
 
 fn sha256_file(path: &Path) -> Result<(String, u64), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -5436,25 +5360,6 @@ fn export_plugin(entry: &Entry, no_binary: bool, dry_run: bool, tier: &str) -> R
     summary["binary_post"] = record["binary"].clone();
     summary["source_post"] = record["source"].clone();
     Ok(summary)
-}
-
-/// Where a crate's index line lives in a sparse index: one and two character
-/// names take their own prefixes, three take the first character, the rest the
-/// first two and the next two.
-fn nora_index_path(name: &str) -> String {
-    let lower = name.to_lowercase();
-    let chars: Vec<char> = lower.chars().collect();
-    match chars.len() {
-        0 => lower,
-        1 => format!("1/{lower}"),
-        2 => format!("2/{lower}"),
-        3 => format!("3/{}/{lower}", chars[0]),
-        _ => format!(
-            "{}/{}/{lower}",
-            chars[0..2].iter().collect::<String>(),
-            chars[2..4].iter().collect::<String>()
-        ),
-    }
 }
 
 /// The versions a crate has, in index order, each with the `cksum` the index
@@ -13660,16 +13565,7 @@ fn cmd_chroot_enter(name: Option<&str>, command: &[String]) -> Result<(), String
 // ---------------------------------------------------------------------------
 
 fn publish_version(dir: &Path) -> String {
-    let text = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with("version") {
-            if let Some((_, value)) = line.split_once('=') {
-                return value.trim().trim_matches('"').to_string();
-            }
-        }
-    }
-    "0.1.0".to_string()
+    zos_bootstrap::publish_version(&mut zos_bootstrap::NativeHost::new(), dir)
 }
 
 fn publish_usage() -> String {
@@ -13981,6 +13877,531 @@ fn cmd_bootstrap_status(repo: &Path, as_json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Percent-encode a local path for use in a `file://` URL or `/local?p=`.
+fn dashboard_encode_path(path: &str) -> String {
+    let mut out = String::new();
+    for b in path.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn dashboard_decode_path(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn dashboard_file_href(path: &Path, live: bool, link_base: Option<&str>) -> String {
+    let encoded = dashboard_encode_path(&path.display().to_string());
+    if let Some(base) = link_base {
+        let base = if base.ends_with('/') {
+            base.to_string()
+        } else {
+            format!("{base}/")
+        };
+        format!("{base}local?p={encoded}")
+    } else if live {
+        format!("local?p={encoded}")
+    } else {
+        format!("file://{encoded}")
+    }
+}
+
+fn fmt_size(n: u64) -> String {
+    if n >= 1024 * 1024 * 1024 {
+        format!("{:.2} GiB", n as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if n >= 1024 * 1024 {
+        format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KiB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// The dashboard page: phase state from `zos bootstrap status`, then every
+/// published artifact and local output as a clickable link. `live` links local
+/// paths to the relative `local?p=` (served by `zos bootstrap dashboard --port
+/// N`, also behind a path prefix) and adds a reload every 10 s. `link_base`
+/// (for example `https://host/zos-bootstrap/`) points static page links at a
+/// live server; with neither, static pages use `file://` links.
+fn bootstrap_dashboard_page(repo: &Path, live: bool, link_base: Option<&str>) -> String {
+    let status = bootstrap_status_value(repo);
+    let out_root = repo.join("publish/three-phase");
+    let local = |p: &Path, label: &str| -> String {
+        format!(
+            "<a href=\"{}\">{}</a>",
+            html_escape(&dashboard_file_href(p, live, link_base)),
+            html_escape(label)
+        )
+    };
+    let external = |u: &str, label: &str| -> String {
+        if u.is_empty() {
+            return String::new();
+        }
+        format!(
+            "<a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">{}</a>",
+            html_escape(u),
+            html_escape(label)
+        )
+    };
+    let next = status["next"].as_str().unwrap_or("");
+    let version = status["version"].as_str().unwrap_or("");
+    let repo_text = status["repo"].as_str().unwrap_or("");
+
+    let mut phases = String::new();
+    for name in ["phase1", "phase2", "phase3"] {
+        let phase = &status["phases"][name];
+        let dir = out_root.join(name);
+        let done = phase["done"].as_bool() == Some(true);
+        let started = phase["started"].as_bool() == Some(true);
+        let (state, class) = if done {
+            ("done", "ok")
+        } else if started {
+            ("partial", "warn")
+        } else {
+            ("not started", "idle")
+        };
+        let mut links: Vec<String> = Vec::new();
+        if dir.is_dir() {
+            links.push(local(&dir, "output dir"));
+            for (file, label) in [
+                ("paths.txt", "paths.txt"),
+                ("iso.txt", "iso.txt"),
+                ("in-distro-build.log", "build log"),
+                ("ipfs-artifacts.tsv", "ipfs-artifacts.tsv"),
+            ] {
+                let p = dir.join(file);
+                if p.is_file() {
+                    let text = match file {
+                        "paths.txt" => format!("{label} ({})", bootstrap_path_count(&p)),
+                        "ipfs-artifacts.tsv" => {
+                            format!("{label} ({})", bootstrap_line_count(&p))
+                        }
+                        _ => label.to_string(),
+                    };
+                    links.push(local(&p, &text));
+                }
+            }
+            for (sub, label) in [("elf", "elf/"), ("wasm", "wasm/"), ("published", "published/")]
+            {
+                let p = dir.join(sub);
+                if p.is_dir() {
+                    links.push(local(&p, &format!("{label} ({})", bootstrap_file_count(&p))));
+                }
+            }
+        }
+        let iso_cell = match phase["iso"].as_str() {
+            Some(iso) if phase["iso_exists"].as_bool() == Some(true) => format!(
+                "{} <span class=\"muted\"><code>{}</code></span>",
+                local(Path::new(iso), "open ISO"),
+                html_escape(iso)
+            ),
+            Some(iso) => format!(
+                "<span class=\"bad\">missing ISO</span> <span class=\"muted\"><code>{}</code></span>",
+                html_escape(iso)
+            ),
+            None => "<span class=\"muted\">no ISO recorded</span>".to_string(),
+        };
+        phases.push_str(&format!(
+            "<section class=\"card {class}\">\n<h2>{} <span class=\"pill {class}\">{state}</span></h2>\n<p class=\"meta\">outputs <b>{}</b> · elf <b>{}</b> · wasm <b>{}</b> · ipfs artifacts <b>{}</b></p>\n<p>ISO: {iso_cell}</p>\n<p class=\"links\">{}</p>\n</section>\n",
+            html_escape(name),
+            phase["paths"].as_u64().unwrap_or(0),
+            phase["elf"].as_u64().unwrap_or(0),
+            phase["wasm"].as_u64().unwrap_or(0),
+            phase["ipfs_artifacts"].as_u64().unwrap_or(0),
+            if links.is_empty() {
+                "<span class=\"muted\">no files yet</span>".to_string()
+            } else {
+                links.join(" · ")
+            },
+        ));
+    }
+
+    let latest_path = repo.join("publish/latest.json");
+    let latest: Value = std::fs::read_to_string(&latest_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    let mut published = String::new();
+    if latest.is_object() {
+        published.push_str(&format!(
+            "<p><b>{}</b> <code>{}</code> · published {} · {}</p>\n",
+            html_escape(latest["name"].as_str().unwrap_or("")),
+            html_escape(latest["version"].as_str().unwrap_or("")),
+            html_escape(latest["published_at"].as_str().unwrap_or("?")),
+            local(&latest_path, "latest.json"),
+        ));
+        let mut top_links: Vec<String> = Vec::new();
+        if let Some(u) = latest["github"].as_str() {
+            top_links.push(external(u, "GitHub repository"));
+        }
+        if let Some(u) = latest["nora"].as_str() {
+            top_links.push(external(u, "nora crate download"));
+        }
+        if let Some(u) = latest["nora_index"].as_str() {
+            top_links.push(format!("<code>{}</code>", html_escape(u)));
+        }
+        if !top_links.is_empty() {
+            published.push_str(&format!(
+                "<p class=\"links\">{}</p>\n",
+                top_links.join(" · ")
+            ));
+        }
+        let mut rows = String::new();
+        for f in latest["files"].as_array().into_iter().flatten() {
+            let name = f["name"].as_str().unwrap_or("");
+            let cid = f["cid"].as_str().unwrap_or("");
+            let bytes = f["bytes"].as_u64().unwrap_or(0);
+            let url = f["url"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{ARCHIVE_CF_IPFS_URL}/ipfs/{cid}"));
+            let file = repo.join("publish").join(name);
+            let local_cell = if file.is_file() {
+                local(&file, "local file")
+            } else {
+                "<span class=\"muted\">no local copy</span>".to_string()
+            };
+            rows.push_str(&format!(
+                "<tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td>{} · {}</td></tr>\n",
+                html_escape(name),
+                fmt_size(bytes),
+                html_escape(cid),
+                external(&url, "IPFS gateway"),
+                local_cell
+            ));
+        }
+        if !rows.is_empty() {
+            published.push_str(&format!("<table><thead><tr><th>file</th><th>size</th><th>CID</th><th>links</th></tr></thead><tbody>\n{rows}</tbody></table>\n"));
+        } else {
+            published.push_str("<p class=\"muted\">latest.json lists no files</p>\n");
+        }
+    } else {
+        published.push_str("<p class=\"muted\">no publish/latest.json yet</p>\n");
+    }
+
+    let tsv = out_root.join("phase3/ipfs-artifacts.tsv");
+    let mut artifact_rows = String::new();
+    let mut artifact_count = 0usize;
+    if let Ok(text) = std::fs::read_to_string(&tsv) {
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 2 {
+                continue;
+            }
+            let name = cols[0].trim();
+            let cid = cols[1].trim();
+            let sha = cols.get(2).map(|s| s.trim()).unwrap_or("");
+            if name.is_empty() || cid.is_empty() {
+                continue;
+            }
+            let mut links = vec![external(
+                &format!("{ARCHIVE_CF_IPFS_URL}/ipfs/{cid}"),
+                "IPFS gateway",
+            )];
+            for sub in ["elf", "wasm", "published", "ipfs"] {
+                let p = out_root.join("phase3").join(sub).join(name);
+                if p.is_file() {
+                    links.push(local(&p, sub));
+                }
+            }
+            artifact_rows.push_str(&format!(
+                "<tr><td><code>{}</code></td><td><code title=\"{}\">{}</code></td><td>{}</td></tr>\n",
+                html_escape(name),
+                html_escape(sha),
+                html_escape(&cid[..16.min(cid.len())]),
+                links.join(" · ")
+            ));
+            artifact_count += 1;
+        }
+    }
+    let artifacts = if artifact_count > 0 {
+        format!(
+            "<p>{} artifact(s) from {} · sha256 is in the tooltip</p>\n<table><thead><tr><th>file</th><th>CID</th><th>links</th></tr></thead><tbody>\n{artifact_rows}</tbody></table>\n",
+            artifact_count,
+            local(&tsv, "ipfs-artifacts.tsv")
+        )
+    } else {
+        "<p class=\"muted\">no phase3/ipfs-artifacts.tsv yet</p>\n".to_string()
+    };
+
+    let mut quick: Vec<String> = Vec::new();
+    quick.push(local(repo, "repo"));
+    if let Ok(root) = repo.join("publish").canonicalize() {
+        if root.is_dir() {
+            quick.push(local(&root, "publish/"));
+        }
+    }
+    if out_root.is_dir() {
+        quick.push(local(&out_root, "three-phase/"));
+    }
+    for (file, label) in [
+        ("publish/latest.json", "latest.json"),
+        ("publish/artifacts-aggregator.html", "artifact aggregator"),
+        ("publish/bootstrap-latest.json", "bootstrap-latest.json"),
+        ("publish/bootstrap-packages-latest.json", "bootstrap-packages-latest.json"),
+        ("publish/iso-latest.json", "iso-latest.json"),
+        ("tools/bootstrap-three-phase.sh", "bootstrap-three-phase.sh"),
+        ("docs/THREE_PHASE_BOOTSTRAP.md", "THREE_PHASE_BOOTSTRAP.md"),
+    ] {
+        let p = repo.join(file);
+        if p.is_file() {
+            quick.push(local(&p, label));
+        }
+    }
+    let run_log = out_root.join("run-all.log");
+    if run_log.is_file() {
+        quick.push(local(&run_log, "run-all.log"));
+    }
+    if live || link_base.is_some() {
+        let href = match link_base {
+            Some(base) if base.ends_with('/') => format!("{base}status.json"),
+            Some(base) => format!("{base}/status.json"),
+            _ => "status.json".to_string(),
+        };
+        quick.push(format!(
+            "<a href=\"{}\">status.json</a>",
+            html_escape(&href)
+        ));
+    }
+
+    let refresh = if live {
+        "<meta http-equiv=\"refresh\" content=\"10\">".to_string()
+    } else {
+        String::new()
+    };
+    format!(
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n{refresh}\n<title>freebuff2 bootstrap dashboard</title>\n<style>\n  :root {{ color-scheme: dark; }}\n  body {{ font: 15px/1.5 system-ui, -apple-system, \"Segoe UI\", sans-serif; max-width: 1100px; margin: 2rem auto; padding: 0 1rem 3rem; background: #0b0f0c; color: #d6ead6; }}\n  h1 {{ font-size: 1.6rem; margin-bottom: .2rem; }}\n  h2 {{ font-size: 1.15rem; margin: 0 0 .5rem; }}\n  a {{ color: #7fdcff; }}\n  code {{ font-family: 'DejaVu Sans Mono', 'Liberation Mono', Menlo, Consolas, 'Courier New', monospace; font-size: 14px; color: #e6ffec; word-break: break-all; }}\n  .muted {{ color: #8aa08a; font-size: 13px; }}\n  .bad {{ color: #ff8f8f; }}\n  .card {{ border: 1px solid #22382a; background: #111812; padding: 14px 16px; border-radius: 10px; margin: 1rem 0; }}\n  .card.ok {{ border-color: #2c6b3f; }}\n  .card.warn {{ border-color: #7a6a2c; }}\n  .pill {{ font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid #22382a; vertical-align: middle; }}\n  .pill.ok {{ background: #123a20; color: #8dffa8; }}\n  .pill.warn {{ background: #3a3112; color: #ffe08d; }}\n  .pill.idle {{ background: #1a1f1a; color: #8aa08a; }}\n  .meta {{ margin: .2rem 0; }}\n  .links {{ display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 8px 0; }}\n  table {{ border-collapse: collapse; width: 100%; font-size: 14px; margin: .6rem 0; }}\n  th, td {{ border-bottom: 1px solid #1c3525; text-align: left; padding: 6px 8px; vertical-align: top; }}\n  th {{ color: #8aa08a; font-weight: 600; }}\n  button {{ background: #123a20; color: #d6ead6; border: 1px solid #2c6b3f; border-radius: 6px; padding: 4px 12px; cursor: pointer; }}\n</style>\n</head>\n<body>\n<h1>freebuff2 bootstrap dashboard</h1>\n<p>repo <code>{repo_text}</code> · version <b>{version}</b> · next phase <b>{next}</b> · generated {stamp} {refresh_btn}</p>\n<p class=\"links\">{quick}</p>\n<h2>Phases</h2>\n{phases}\n<section class=\"card\">\n<h2>Published source</h2>\n{published}</section>\n<section class=\"card\">\n<h2>Phase 3 IPFS artifacts</h2>\n{artifacts}</section>\n</body>\n</html>\n",
+        repo_text = html_escape(repo_text),
+        version = html_escape(version),
+        next = html_escape(next),
+        stamp = html_escape(&now_stamp()),
+        refresh_btn = if live {
+            String::new()
+        } else {
+            "<button onclick=\"location.reload()\">Refresh</button>".to_string()
+        },
+        quick = quick.join(" · "),
+    )
+}
+
+fn dashboard_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "json" => "application/json",
+        "txt" | "log" | "tsv" | "md" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        "js" => "application/javascript",
+        "css" => "text/css",
+        "gz" | "tgz" => "application/gzip",
+        "iso" => "application/x-iso9660-image",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Only paths inside the repo or the recorded ISO may be opened through the
+/// live dashboard's `/local` route.
+fn dashboard_local_allowed(repo: &Path, canonical: &Path) -> bool {
+    if let Ok(root) = repo.canonicalize() {
+        if canonical.starts_with(&root) {
+            return true;
+        }
+    }
+    let status = bootstrap_status_value(repo);
+    for name in ["phase1", "phase2", "phase3"] {
+        if let Some(iso) = status["phases"][name]["iso"].as_str() {
+            if let Ok(iso) = Path::new(iso).canonicalize() {
+                if canonical == iso {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn dashboard_dir_listing(canonical: &Path, live: bool, link_base: Option<&str>) -> String {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(canonical)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    entries.sort();
+    let mut rows = String::new();
+    for p in entries {
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("?")
+            .to_string();
+        let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+        let (label, size_text) = if p.is_dir() {
+            (format!("{name}/"), "dir".to_string())
+        } else {
+            (name, fmt_size(size))
+        };
+        rows.push_str(&format!(
+            "<tr><td><a href=\"{}\">{}</a></td><td>{}</td></tr>\n",
+            html_escape(&dashboard_file_href(&p, live, link_base)),
+            html_escape(&label),
+            size_text
+        ));
+    }
+    format!(
+        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{title}</title>\n<style>body{{font:15px/1.5 system-ui,sans-serif;max-width:1000px;margin:2rem auto;padding:0 1rem;background:#0b0f0c;color:#d6ead6}}a{{color:#7fdcff}}code{{font-family:'DejaVu Sans Mono','Liberation Mono',Menlo,Consolas,'Courier New',monospace;font-size:14px;color:#e6ffec;word-break:break-all}}table{{border-collapse:collapse;width:100%;font-size:14px}}td{{border-bottom:1px solid #1c3525;padding:6px 8px}}</style></head><body>\n<h1>{title}</h1>\n<p><code>{path}</code> · <a href=\"./\">dashboard</a></p>\n<table><tbody>\n{rows}</tbody></table>\n</body></html>\n",
+        title = html_escape(&canonical.display().to_string()),
+        path = html_escape(&canonical.display().to_string()),
+    )
+}
+
+fn dashboard_serve(repo: &Path, port: &str) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind(format!("127.0.0.1:{port}"))
+        .map_err(|e| format!("dashboard: bind 127.0.0.1:{port}: {e}"))?;
+    eprintln!(
+        "zos bootstrap dashboard: http://127.0.0.1:{port}/ (Ctrl-C to stop)"
+    );
+    for stream in listener.incoming() {
+        let mut stream = match stream {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let mut buf = [0u8; 8192];
+        let n = match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let first = req.lines().next().unwrap_or("");
+        let target = first.split_whitespace().nth(1).unwrap_or("/");
+        let (path, query) = match target.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (target, ""),
+        };
+        let body: Vec<u8>;
+        let (status_line, ctype): (&str, &str) = match path {
+            "/" | "/index.html" => {
+                body = bootstrap_dashboard_page(repo, true, None).into_bytes();
+                ("200 OK", "text/html; charset=utf-8")
+            }
+            "/status.json" => {
+                body = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&bootstrap_status_value(repo)).unwrap()
+                )
+                .into_bytes();
+                ("200 OK", "application/json")
+            }
+            "/local" => {
+                let raw = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("p="))
+                    .map(dashboard_decode_path)
+                    .unwrap_or_default();
+                match PathBuf::from(&raw).canonicalize() {
+                    Ok(c) if dashboard_local_allowed(repo, &c) => {
+                        if c.is_dir() {
+                            body = dashboard_dir_listing(&c, true, None).into_bytes();
+                            ("200 OK", "text/html; charset=utf-8")
+                        } else {
+                            match std::fs::read(&c) {
+                                Ok(bytes) => {
+                                    let ctype = dashboard_content_type(&c);
+                                    body = bytes;
+                                    ("200 OK", ctype)
+                                }
+                                Err(_) => {
+                                    body = b"not found\n".to_vec();
+                                    ("404 Not Found", "text/plain; charset=utf-8")
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        body = b"not allowed\n".to_vec();
+                        ("403 Forbidden", "text/plain; charset=utf-8")
+                    }
+                }
+            }
+            _ => {
+                body = b"not found\n".to_vec();
+                ("404 Not Found", "text/plain; charset=utf-8")
+            }
+        };
+        let head = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&body);
+    }
+    Ok(())
+}
+
+fn cmd_bootstrap_dashboard(repo: &Path, rest: &[String], as_json: bool) -> Result<(), String> {
+    let serve_port = opt(rest, "--port")
+        .or_else(|| opt(rest, "--serve"))
+        .map(str::to_string);
+    if let Some(port) = serve_port {
+        return dashboard_serve(repo, &port);
+    }
+    if flag(rest, "--serve") {
+        return dashboard_serve(repo, "8790");
+    }
+    let out = match opt(rest, "--out") {
+        Some(path) => PathBuf::from(path),
+        None => repo.join("publish/dashboard.html"),
+    };
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
+    let link_base = opt(rest, "--link-base");
+    let html = bootstrap_dashboard_page(repo, false, link_base);
+    std::fs::write(&out, &html).map_err(|e| format!("{}: {e}", out.display()))?;
+    if as_json {
+        let status = bootstrap_status_value(repo);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "out": out,
+                "bytes": html.len(),
+                "next": status["next"],
+                "url": format!("file://{}", out.display()),
+            }))
+            .unwrap()
+        );
+    } else {
+        println!("{}", out.display());
+        println!("open: file://{}", out.display());
+    }
+    Ok(())
+}
+
 fn bootstrap_script(repo: &Path) -> Result<PathBuf, String> {
     let script = repo.join("tools/bootstrap-three-phase.sh");
     if !script.is_file() {
@@ -14091,612 +14512,99 @@ fn cmd_bootstrap_doctor(repo: &Path, as_json: bool) -> Result<(), String> {
     }
 }
 
-fn bootstrap_zos_dir(explicit: Option<&str>) -> PathBuf {
-    if let Some(path) = explicit {
-        return PathBuf::from(path);
-    }
-    if let Ok(path) = std::env::var("ZOS_CLI_DIR") {
-        if !path.trim().is_empty() {
-            return PathBuf::from(path);
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Ok(text) = std::fs::read_to_string(cwd.join("Cargo.toml")) {
-            if text.lines().any(|l| l.trim().replace(' ', "") == "name=\"zos-cli\"") {
-                return cwd;
-            }
-        }
-    }
-    home_dir().join("projects/zos-cli")
-}
-
-fn publish_curl_with_header(
-    url: &str,
-    method: &str,
-    data: &[u8],
-    header: &str,
-) -> Result<(u16, Vec<u8>), String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            "300",
-            "-w",
-            "\n%{http_code}",
-            "-X",
-            method,
-            "-H",
-            "Content-Type: application/octet-stream",
-            "-H",
-            header,
-            "--data-binary",
-            "@-",
-        ])
-        .arg(url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("curl: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(data);
-    }
-    let out = child.wait_with_output().map_err(|e| format!("curl: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{method} {url}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let mut body = out.stdout;
-    let pos = body
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .ok_or_else(|| format!("{method} {url}: no HTTP status"))?;
-    let status: u16 = String::from_utf8_lossy(&body[pos + 1..])
-        .trim()
-        .parse()
-        .unwrap_or(0);
-    body.truncate(pos);
-    Ok((status, body))
-}
-
-/// Raw-block fallback: PUT the block and pin it on the pastebin IPFS node.
-fn bootstrap_pastebin_block(api: &str, data: &[u8]) -> Result<String, String> {
-    if data.len() > 16 * 1024 * 1024 {
-        return Err(format!(
-            "file is {} bytes: too big for the pastebin raw-block fallback",
-            data.len()
-        ));
-    }
-    let cid = archive_raw_cid(data)?;
-    let token = match std::env::var("IPFS_WRITE_TOKEN") {
-        Ok(t) if !t.trim().is_empty() => t.trim().to_string(),
-        _ => {
-            let registry = std::env::var("KANT_SOPS_REGISTRY")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| {
-                    PathBuf::from("/mnt/data1/kant/pastebin/.sops/registry.sops.yaml")
-                });
-            let age_key = std::env::var("SOPS_AGE_KEY_FILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| home_dir().join(".config/sops/age/keys.txt"));
-            sops_extract_expr(&registry, "[\"IPFS_WRITE_TOKEN\"]", &age_key)?
-        }
-    };
-    let api = api.trim_end_matches('/');
-    let header = format!("x-ipfs-token: {token}");
-    let (status, body) =
-        publish_curl_with_header(&format!("{api}/api/ipfs/block/{cid}"), "PUT", data, &header)?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "pastebin ipfs block {cid}: HTTP {status}: {}",
-            String::from_utf8_lossy(&body).trim()
-        ));
-    }
-    let (status, body) =
-        publish_curl_with_header(&format!("{api}/api/ipfs/pin/{cid}"), "POST", b"", &header)?;
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "pastebin ipfs pin {cid}: HTTP {status}: {}",
-            String::from_utf8_lossy(&body).trim()
-        ));
-    }
-    Ok(cid)
-}
-
-/// PUT one file to nora raw (replace when bytes differ), add it to IPFS (with
-/// the pastebin raw-block fallback), and return the manifest entry.
-fn bootstrap_zos_publish_file(
-    path: &Path,
-    role: &str,
-    mime: &str,
-    version: &str,
-    nora_base: &str,
-    nora_public: &str,
-    ipfs_url: &str,
-    pastebin_api: &str,
-    as_json: bool,
-) -> Result<Value, String> {
-    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let digest = sha256_hex(&data);
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| format!("{}: no file name", path.display()))?;
-    let key = format!("zos-cli/{version}/{name}");
-    let url = format!("{}/raw/{}", nora_base.trim_end_matches('/'), key);
-    let (status, _) = curl_send_bytes(&url, "PUT", &data)?;
-    let mut action = "created";
-    if status == 409 {
-        let (get_status, old) = curl_get_bytes(&url)?;
-        if get_status == 200 && sha256_hex(&old) == digest {
-            action = "unchanged";
-        } else {
-            let (del_status, _) = curl_send_bytes(&url, "DELETE", b"")?;
-            if !(200..300).contains(&del_status) {
-                return Err(format!("nora {key}: DELETE returned HTTP {del_status}"));
-            }
-            let (put_status, _) = curl_send_bytes(&url, "PUT", &data)?;
-            if !(200..300).contains(&put_status) {
-                return Err(format!("nora {key}: replace PUT returned HTTP {put_status}"));
-            }
-            action = "replaced";
-        }
-    } else if !(200..300).contains(&status) {
-        return Err(format!("nora {key}: PUT returned HTTP {status}"));
-    }
-    if !as_json {
-        println!("{action}  {key}  {} bytes  sha256 {digest}", data.len());
-    }
-    let mut cid: Option<String> = None;
-    let add_url = format!("{}/api/ipfs/add", ipfs_url.trim_end_matches('/'));
-    if let Ok((st, body)) = curl_send_bytes(&add_url, "POST", &data) {
-        if (200..300).contains(&st) {
-            if let Ok(value) = serde_json::from_slice::<Value>(&body) {
-                cid = value
-                    .get("cid")
-                    .or_else(|| value.get("Cid"))
-                    .or_else(|| value.get("Hash"))
-                    .and_then(Value::as_str)
-                    .map(String::from);
-            }
-        }
-    }
-    let cid = match cid {
-        Some(cid) => cid,
-        None => bootstrap_pastebin_block(pastebin_api, &data)?,
-    };
-    if !as_json {
-        println!("published {name}: cid {cid}  nora {key}");
-    }
-    Ok(json!({
-        "name": name,
-        "role": role,
-        "bytes": data.len(),
-        "sha256": digest,
-        "type": mime,
-        "cid": cid,
-        "nora": format!("{}/raw/{}", nora_public.trim_end_matches('/'), key),
-        "nora_local": url,
-    }))
-}
-
-fn bootstrap_zos_page(artifacts: &Value) -> String {
-    let version = artifacts.get("version").and_then(Value::as_str).unwrap_or("");
-    let commit = artifacts.get("commit").and_then(Value::as_str).unwrap_or("");
-    let published = artifacts.get("published").and_then(Value::as_str).unwrap_or("");
-    let repo = artifacts.get("repo").and_then(Value::as_str).unwrap_or("");
-    let files = artifacts
-        .get("files")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut rows = String::new();
-    for f in &files {
-        let name = f.get("name").and_then(Value::as_str).unwrap_or("");
-        let role = f.get("role").and_then(Value::as_str).unwrap_or("");
-        let bytes = f.get("bytes").and_then(Value::as_u64).unwrap_or(0);
-        let sha = f.get("sha256").and_then(Value::as_str).unwrap_or("");
-        let cid = f.get("cid").and_then(Value::as_str).unwrap_or("");
-        let nora = f.get("nora").and_then(Value::as_str).unwrap_or("");
-        rows.push_str(&format!(
-            "<tr><td><code>{name}</code></td><td>{role}</td><td>{bytes}</td><td><code title=\"{sha}\">{}</code></td><td><a href=\"{nora}\">nora</a> · <a href=\"/ipfs/{cid}\">cloudflare ipfs</a></td></tr>\n",
-            &sha[..16.min(sha.len())]
-        ));
-    }
-    let first_bin = files
-        .iter()
-        .find(|f| f.get("role").and_then(Value::as_str) == Some("binary"))
-        .and_then(|f| f.get("cid"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>zos-cli — source and binaries</title></head><body>\n<h1>zos-cli — source and binaries</h1>\n<p>Version {version} · commit <code>{}</code> · published {published}</p>\n<p>Source repository: <a href=\"{repo}\">{repo}</a><br>\nArtifact manifest: <a href=\"/artifacts.json\">/artifacts.json</a> · CID list: <a href=\"/api/list\">/api/list</a></p>\n<p>Browser wasm runtime: <a href=\"/demo.html\">NORA wasm demo</a> · <a href=\"/nora.wasm\">/nora.wasm</a> · <a href=\"/nora-wasm.js\">/nora-wasm.js</a></p>\n<table><thead><tr><th>file</th><th>role</th><th>bytes</th><th>sha256</th><th>mirrors</th></tr></thead><tbody>\n{rows}</tbody></table>\n<h2>Install the binary</h2>\n<pre>curl -fL https://zos-cli.jmikedupont2.workers.dev/ipfs/{first_bin} -o zos\nchmod +x zos\nsha256sum zos</pre>\n</body></html>\n",
-        &commit[..12.min(commit.len())]
-    )
-}
-
-/// The `cksum` nora's sparse index holds for one crate version, if any.
-fn bootstrap_zos_crate_cksum(nora_base: &str, name: &str, version: &str) -> Option<String> {
-    let url = format!(
-        "{}/cargo/index/{}",
-        nora_base.trim_end_matches('/'),
-        nora_index_path(name)
-    );
-    let (code, body) = curl_get_bytes(&url).ok()?;
-    if code != 200 {
-        return None;
-    }
-    for line in String::from_utf8_lossy(&body).lines() {
-        if let Ok(value) = serde_json::from_str::<Value>(line) {
-            if value.get("vers").and_then(Value::as_str) == Some(version) {
-                return Some(
-                    value
-                        .get("cksum")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                );
-            }
-        }
-    }
-    None
-}
-
-/// Publish the crate at `dir` to nora's cargo registry when that version is not
-/// in the sparse index yet, then check that the index `cksum` matches the
-/// downloaded `.crate`. nora's publish route needs no real token; cargo asks
-/// for one, so a placeholder is passed.
-fn bootstrap_zos_publish_crate(
-    dir: &Path,
-    version: &str,
-    nora_base: &str,
-    skip_publish: bool,
-    as_json: bool,
-) -> Result<Value, String> {
-    let name = "zos-cli";
-    let base = nora_base.trim_end_matches('/');
-    let index_url = format!("{base}/cargo/index/{}", nora_index_path(name));
-    let download_url = format!("{base}/cargo/api/v1/crates/{name}/{version}/download");
-    let existing = bootstrap_zos_crate_cksum(base, name, version);
-    if skip_publish {
-        return Ok(json!({
-            "name": name,
-            "version": version,
-            "status": if existing.is_some() { "present" } else { "not published" },
-            "cksum": existing,
-            "index": index_url,
-            "download": download_url,
-        }));
-    }
-    let status = if existing.is_some() {
-        "unchanged"
-    } else {
-        let out = std::process::Command::new("cargo")
-            .args(["publish", "--registry", "nora", "--no-verify", "--allow-dirty"])
-            .current_dir(dir)
-            .env(
-                "CARGO_REGISTRIES_NORA_INDEX",
-                format!("sparse+{base}/cargo/index/"),
-            )
-            .env("CARGO_REGISTRIES_NORA_TOKEN", "anonymous")
-            .output()
-            .map_err(|e| format!("cargo publish {name} {version}: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "cargo publish {name} {version}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        "published"
-    };
-    let cksum = bootstrap_zos_crate_cksum(base, name, version)
-        .ok_or_else(|| format!("nora cargo index has no {name} {version} after publish"))?;
-    let (code, bytes) = curl_get_bytes(&download_url)?;
-    if code != 200 {
-        return Err(format!("nora crate download {name} {version}: HTTP {code}"));
-    }
-    let got = sha256_hex(&bytes);
-    if got != cksum {
-        return Err(format!(
-            "nora crate {name} {version}: download sha256 {got} != index cksum {cksum}"
-        ));
-    }
-    if !as_json {
-        println!("{status}  cargo {name} {version}  cksum {cksum}  {download_url}");
-    }
-    Ok(json!({
-        "name": name,
-        "version": version,
-        "status": status,
-        "cksum": cksum,
-        "bytes": bytes.len(),
-        "index": index_url,
-        "download": download_url,
-    }))
-}
-
 /// `zos bootstrap zos` — the CLI publishes itself: source tarball of HEAD, the
 /// running binary, and their manifest go to nora raw and IPFS, and the crate to
 /// nora's cargo registry; the Cloudflare Worker assets are staged, and every URL
 /// and staged file is verified. The Worker deploy runs only with `--deploy`.
 fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
-    let dir = bootstrap_zos_dir(opt(rest, "--dir"));
-    if !dir.join("Cargo.toml").is_file() {
-        return Err(format!("zos bootstrap zos: no Cargo.toml in {}", dir.display()));
+    use zos_bootstrap::{NativeHost, Opts};
+
+    let mut opts = Opts::default();
+    if let Some(dir) = opt(rest, "--dir") {
+        opts.dir = Some(PathBuf::from(dir));
     }
-    let binary = match opt(rest, "--binary") {
-        Some(path) => PathBuf::from(path),
-        None => std::env::current_exe().map_err(|e| format!("current exe: {e}"))?,
-    };
-    if !binary.is_file() {
-        return Err(format!("zos bootstrap zos: binary not found: {}", binary.display()));
+    if let Some(binary) = opt(rest, "--binary") {
+        opts.binary = Some(PathBuf::from(binary));
     }
-    let version = opt(rest, "--version")
-        .map(str::to_string)
-        .unwrap_or_else(|| publish_version(&dir));
-    let root = dir.display().to_string();
-    let commit = git_cmd(&root, &["rev-parse", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let commit_date = git_cmd(&root, &["show", "-s", "--format=%cI", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let dirty = git_cmd(&root, &["status", "--porcelain"])
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
-    let skip_publish = flag(rest, "--skip-publish");
-    let deploy = flag(rest, "--deploy");
-    let nora_base = std::env::var("NORA_URL").unwrap_or_else(|_| DEFAULT_NORA.to_string());
-    let nora_public = std::env::var("NORA_PUBLIC")
+    if let Some(version) = opt(rest, "--version") {
+        opts.version = Some(version.to_string());
+    }
+    opts.skip_publish = flag(rest, "--skip-publish");
+    opts.nora_base = std::env::var("NORA_URL").unwrap_or_else(|_| DEFAULT_NORA.to_string());
+    opts.nora_public = std::env::var("NORA_PUBLIC")
         .unwrap_or_else(|_| "https://solana.solfunmeme.com/nora".to_string());
-    let ipfs_url = std::env::var("IPFS_URL").unwrap_or_else(|_| "http://127.0.0.1:8094".to_string());
-    let pastebin_api = std::env::var("PASTEBIN_IPFS_API")
+    opts.ipfs_url = std::env::var("IPFS_URL").unwrap_or_else(|_| "http://127.0.0.1:8094".to_string());
+    opts.pastebin_api = std::env::var("PASTEBIN_IPFS_API")
         .unwrap_or_else(|_| "http://127.0.0.1:8090".to_string());
 
-    let build = dir.join("build");
-    std::fs::create_dir_all(&build).map_err(|e| format!("{}: {e}", build.display()))?;
-    let source_path = build.join(format!("zos-cli-{version}-src.tar.gz"));
-    publish_source_tarball(&dir, &source_path)?;
-    let bin_out = build.join(format!("zos-{version}-x86_64-linux"));
-    // A previous run's binary is left behind read-only, and copy has to
-    // truncate it, so the second run would fail with EACCES. Unlinking needs
-    // only write permission on the directory, not on the file, so this works
-    // whatever mode the last run or an operator left there. CI never sees it
-    // because checkout cleans the workspace; a local re-run always does.
-    let _ = std::fs::remove_file(&bin_out);
-    std::fs::copy(&binary, &bin_out)
-        .map_err(|e| format!("copy {}: {e}", binary.display()))?;
+    let mut host = NativeHost::new();
+    // The pastebin block fallback may find its write token behind sops rather
+    // than in the environment, and the registry and age-key paths that lookup
+    // needs are this binary's business, not the portable core's.
+    host.secret_hook = Some(Box::new(|key: &str| {
+        let registry = std::env::var("KANT_SOPS_REGISTRY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from("/mnt/data1/kant/pastebin/.sops/registry.sops.yaml")
+            });
+        let age_key = std::env::var("SOPS_AGE_KEY_FILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| home_dir().join(".config/sops/age/keys.txt"));
+        sops_extract_expr(&registry, &format!("[\"{key}\"]"), &age_key)
+    }));
 
-    let stage_or_publish = |path: &Path, role: &str, mime: &str| -> Result<Value, String> {
-        if skip_publish {
-            let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let key = format!("zos-cli/{version}/{name}");
-            Ok(json!({
-                "name": name,
-                "role": role,
-                "bytes": data.len(),
-                "sha256": sha256_hex(&data),
-                "type": mime,
-                "cid": archive_raw_cid(&data)?,
-                "nora": format!("{}/raw/{}", nora_public.trim_end_matches('/'), key),
-                "nora_local": format!("{}/raw/{}", nora_base.trim_end_matches('/'), key),
-            }))
-        } else {
-            bootstrap_zos_publish_file(
-                path,
-                role,
-                mime,
-                &version,
-                &nora_base,
-                &nora_public,
-                &ipfs_url,
-                &pastebin_api,
-                as_json,
-            )
+    let mut progress = |line: &str| {
+        if !as_json {
+            println!("{line}");
         }
     };
+    let mut report = zos_bootstrap::run(&mut host, &opts, &mut progress)?;
 
-    let cf = dir.join("cloudflare");
-    let static_dir = cf.join("static");
-    let mut files: Vec<Value> = Vec::new();
-    for (path, role, mime) in [
-        (&source_path, "source", "application/gzip"),
-        (&bin_out, "binary", "application/octet-stream"),
-    ] {
-        files.push(stage_or_publish(path, role, mime)?);
-    }
-    // The browser wasm runtime in cloudflare/static travels with the CLI: it
-    // gets a nora key and a CID like every other artifact.
-    for (name, role, mime) in [
-        ("nora.wasm", "wasm", "application/wasm"),
-        ("nora-wasm.js", "wasm-driver", "application/javascript"),
-        ("demo.html", "wasm-demo", "text/html"),
-    ] {
-        let path = static_dir.join(name);
-        if path.is_file() {
-            files.push(stage_or_publish(&path, role, mime)?);
+    // --deploy shells out to wrangler, which has no browser form at all, so
+    // it is the one part of the sequence that stays here rather than in the
+    // core. Everything above this line is the portable run.
+    if flag(rest, "--deploy") {
+        if opts.skip_publish {
+            return Err(
+                "zos bootstrap zos: --deploy needs publishing (drop --skip-publish)".to_string(),
+            );
         }
-    }
-
-    let artifacts = json!({
-        "name": "zos-cli",
-        "version": version,
-        "repo": "https://github.com/meta-introspector/zos-cli",
-        "commit": commit,
-        "built_with": "nix build .#zos-cli",
-        "published": commit_date,
-        "files": files,
-    });
-    let manifest_path = build.join(format!("zos-cli-{version}-manifest.json"));
-    std::fs::write(
-        &manifest_path,
-        format!("{}\n", serde_json::to_string_pretty(&artifacts).unwrap()),
-    )
-    .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-    let manifest_entry = stage_or_publish(&manifest_path, "manifest", "application/json")?;
-    let mut all_entries = files.clone();
-    all_entries.push(manifest_entry);
-
-    let assets = cf.join("assets");
-    if assets.exists() {
-        std::fs::remove_dir_all(&assets).map_err(|e| format!("{}: {e}", assets.display()))?;
-    }
-    std::fs::create_dir_all(assets.join("files"))
-        .map_err(|e| format!("{}: {e}", assets.display()))?;
-    if static_dir.is_dir() {
-        if let Ok(rd) = std::fs::read_dir(&static_dir) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p.is_file() {
-                    let _ = std::fs::copy(&p, assets.join(entry.file_name()));
-                }
-            }
-        }
-    }
-    let mut cid_map = serde_json::Map::new();
-    for e in &all_entries {
-        let name = e.get("name").and_then(Value::as_str).unwrap_or("");
-        let cid = e.get("cid").and_then(Value::as_str).unwrap_or("");
-        let from_build = build.join(name);
-        let source = if from_build.is_file() {
-            from_build
-        } else {
-            static_dir.join(name)
-        };
-        if let Err(err) = std::fs::copy(&source, assets.join("files").join(cid)) {
-            return Err(format!("stage {name}: {err}"));
-        }
-        cid_map.insert(
-            cid.to_string(),
-            json!({
-                "name": name,
-                "role": e.get("role").cloned().unwrap_or(Value::Null),
-                "bytes": e.get("bytes").cloned().unwrap_or(Value::Null),
-                "sha256": e.get("sha256").cloned().unwrap_or(Value::Null),
-                "type": e.get("type").cloned().unwrap_or(Value::Null),
-            }),
-        );
-    }
-    std::fs::write(
-        assets.join("manifest.json"),
-        format!("{}\n", serde_json::to_string_pretty(&Value::Object(cid_map)).unwrap()),
-    )
-    .map_err(|e| format!("manifest.json: {e}"))?;
-    std::fs::write(
-        assets.join("artifacts.json"),
-        format!("{}\n", serde_json::to_string_pretty(&artifacts).unwrap()),
-    )
-    .map_err(|e| format!("artifacts.json: {e}"))?;
-    std::fs::write(assets.join("index.html"), bootstrap_zos_page(&artifacts))
-        .map_err(|e| format!("index.html: {e}"))?;
-
-    let mut errors: Vec<String> = Vec::new();
-    let mut checked = 0usize;
-    for e in &all_entries {
-        let name = e.get("name").and_then(Value::as_str).unwrap_or("-");
-        let cid = e.get("cid").and_then(Value::as_str).unwrap_or("");
-        let want_sha = e.get("sha256").and_then(Value::as_str).unwrap_or("");
-        let want_bytes = e.get("bytes").and_then(Value::as_u64).unwrap_or(0);
-        match std::fs::read(assets.join("files").join(cid)) {
-            Ok(bytes) if bytes.len() as u64 == want_bytes && sha256_hex(&bytes) == want_sha => {
-                checked += 1;
-            }
-            Ok(bytes) => errors.push(format!(
-                "staged {name}: bytes {}/{} sha256 {}/{}",
-                bytes.len(),
-                want_bytes,
-                &sha256_hex(&bytes)[..12],
-                &want_sha[..12.min(want_sha.len())]
-            )),
-            Err(err) => errors.push(format!("staged {name}: {err}")),
-        }
-        if !skip_publish {
-            let nora_url = e.get("nora_local").and_then(Value::as_str).unwrap_or("");
-            match curl_get_bytes(nora_url) {
-                Ok((200, bytes)) if sha256_hex(&bytes) == want_sha => checked += 1,
-                Ok((code, _)) => errors.push(format!("nora {nora_url}: HTTP {code}")),
-                Err(err) => errors.push(err),
-            }
-        }
-    }
-    let mut cargo_info = Value::Null;
-    match bootstrap_zos_publish_crate(&dir, &version, &nora_base, skip_publish, as_json) {
-        Ok(info) => {
-            if info.get("status").and_then(Value::as_str) == Some("not published") {
-                errors.push(format!(
-                    "nora cargo index has no zos-cli {version}: {}",
-                    info.get("index").and_then(Value::as_str).unwrap_or("")
-                ));
-            } else {
-                checked += 1;
-            }
-            cargo_info = info;
-        }
-        Err(err) => errors.push(err),
-    }
-    let mut deployed = false;
-    if deploy {
-        if skip_publish {
-            return Err("zos bootstrap zos: --deploy needs publishing (drop --skip-publish)".to_string());
-        }
-        cmd_publish_worker(&dir)?;
-        deployed = true;
+        cmd_publish_worker(&report.dir)?;
+        report.deployed = true;
         if let Err(err) = cmd_publish_verify(
             "https://zos-cli.jmikedupont2.workers.dev",
-            Some(&manifest_path),
+            Some(Path::new(&report.manifest)),
             as_json,
         ) {
-            errors.push(err);
+            report.errors.push(err);
         } else {
-            checked += 1;
+            report.checked += 1;
         }
     }
-    let ok = errors.is_empty();
+    report.ok = report.errors.is_empty();
+
     if as_json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&json!({
-                "version": version,
-                "commit": commit,
-                "dirty": dirty,
-                "binary": binary.display().to_string(),
-                "manifest": manifest_path.display().to_string(),
-                "assets": assets.display().to_string(),
-                "deployed": deployed,
-                "published": !skip_publish,
-                "cargo": cargo_info,
-                "files": all_entries,
-                "checked": checked,
-                "errors": errors,
-                "ok": ok,
-            }))
-            .unwrap()
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
     } else {
         println!(
-            "zos bootstrap zos: v{version} {} {}{} -> {}",
-            &commit[..12.min(commit.len())],
-            binary.display(),
-            if dirty { " (dirty tree)" } else { "" },
-            if skip_publish {
+            "zos bootstrap zos: v{} {} {}{} -> {}",
+            report.version,
+            &report.commit[..12.min(report.commit.len())],
+            report.binary,
+            if report.dirty { " (dirty tree)" } else { "" },
+            if !report.published {
                 "staged only".to_string()
-            } else if deployed {
+            } else if report.deployed {
                 "published and deployed".to_string()
             } else {
                 "published, Worker not deployed".to_string()
             }
         );
-        println!("  assets: {}", assets.display());
-        for e in &all_entries {
+        println!("  assets: {}", report.assets);
+        for e in &report.files {
             println!(
                 "  {}: cid {} nora {}",
                 e.get("name").and_then(Value::as_str).unwrap_or("-"),
@@ -14704,28 +14612,36 @@ fn cmd_bootstrap_zos(rest: &[String], as_json: bool) -> Result<(), String> {
                 e.get("nora_local").and_then(Value::as_str).unwrap_or("-")
             );
         }
-        if let Some(cksum) = cargo_info.get("cksum").and_then(Value::as_str) {
+        if let Some(cksum) = report.cargo.get("cksum").and_then(Value::as_str) {
             println!(
-                "  cargo: zos-cli {version} {} cksum {cksum}",
-                cargo_info.get("status").and_then(Value::as_str).unwrap_or("-")
+                "  cargo: zos-cli {} {} cksum {cksum}",
+                report.version,
+                report
+                    .cargo
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-")
             );
         }
-        for e in &errors {
+        for e in &report.errors {
             println!("FAIL {e}");
         }
-        if ok {
-            println!("ok  {checked} check(s) passed");
+        if report.ok {
+            println!("ok  {} check(s) passed", report.checked);
         }
     }
-    if ok {
+    if report.ok {
         Ok(())
     } else {
-        Err(format!("zos bootstrap zos: {} check(s) failed", errors.len()))
+        Err(format!(
+            "zos bootstrap zos: {} check(s) failed",
+            report.errors.len()
+        ))
     }
 }
 
 fn cmd_bootstrap(rest: &[String], as_json: bool) -> Result<(), String> {
-    const HELP: &str = "zos bootstrap <status|phase1|phase2|phase3|all|doctor|zos> [--dir DIR] [--iso PATH] [--out-root DIR] [--skip-publish] [--json]\n\n  zos bootstrap zos [--dir DIR] [--binary PATH] [--version V] [--skip-publish] [--deploy] [--json]\n                                     zos publishes itself: source tarball of HEAD, the running\n                                     binary and their manifest to nora raw + IPFS; stage the\n                                     Cloudflare Worker assets; verify every URL and file\n                                     (--deploy also deploys the Worker)\n  zos bootstrap status [--dir DIR] [--json]\n                                     show phase state, ISO, ELF/wasm and IPFS artifact counts\n  zos bootstrap phase1 [--dir DIR] [--out-root DIR]\n                                     host Nix build: ISO, chroot, wasm, ELF plugins\n  zos bootstrap phase2 [--dir DIR] [--iso ISO] [--out-root DIR]\n                                     rebuild the flake inside the ISO chroot\n  zos bootstrap phase3 [--dir DIR] [--iso ISO] [--skip-publish] [--out-root DIR]\n                                     publish source/artifacts to IPFS + Nora, rebuild from published source\n  zos bootstrap all [--dir DIR] [--out-root DIR] [--skip-publish]\n                                     run phase1, then phase2, then phase3\n  zos bootstrap doctor [--dir DIR] [--json]\n                                     check repo scripts, tools and phase-1 ISO\n\n  The repo defaults to $ZOS_FREEBUFF2_DIR, else ~/projects/freebuff2.";
+    const HELP: &str = "zos bootstrap <status|phase1|phase2|phase3|all|doctor|zos|dashboard> [--dir DIR] [--iso PATH] [--out-root DIR] [--skip-publish] [--json]\n\n  zos bootstrap zos [--dir DIR] [--binary PATH] [--version V] [--skip-publish] [--deploy] [--json]\n                                     zos publishes itself: source tarball of HEAD, the running\n                                     binary and their manifest to nora raw + IPFS; stage the\n                                     Cloudflare Worker assets; verify every URL and file\n                                     (--deploy also deploys the Worker)\n  zos bootstrap status [--dir DIR] [--json]\n                                     show phase state, ISO, ELF/wasm and IPFS artifact counts\n  zos bootstrap phase1 [--dir DIR] [--out-root DIR]\n                                     host Nix build: ISO, chroot, wasm, ELF plugins\n  zos bootstrap phase2 [--dir DIR] [--iso ISO] [--out-root DIR]\n                                     rebuild the flake inside the ISO chroot\n  zos bootstrap phase3 [--dir DIR] [--iso ISO] [--skip-publish] [--out-root DIR]\n                                     publish source/artifacts to IPFS + Nora, rebuild from published source\n  zos bootstrap all [--dir DIR] [--out-root DIR] [--skip-publish]\n                                     run phase1, then phase2, then phase3\n  zos bootstrap doctor [--dir DIR] [--json]\n                                     check repo scripts, tools and phase-1 ISO\n  zos bootstrap dashboard [--dir DIR] [--out FILE] [--port N] [--link-base URL] [--json]\n                                     write publish/dashboard.html: phase state and\n                                     clickable links to outputs, ISO, published\n                                     files, nora and IPFS; --port N serves a live\n                                     page (also opens local files and dirs);\n                                     --link-base URL makes page links point at\n                                     that live server (for a hosted page)\n\n  The repo defaults to $ZOS_FREEBUFF2_DIR, else ~/projects/freebuff2.";
     if flag(rest, "--help") || flag(rest, "-h") {
         return Err(HELP.to_string());
     }
@@ -14735,7 +14651,7 @@ fn cmd_bootstrap(rest: &[String], as_json: bool) -> Result<(), String> {
     if sub == "zos" {
         return cmd_bootstrap_zos(rest, as_json);
     }
-    let value_flags = ["--dir", "--iso", "--out-root"];
+    let value_flags = ["--dir", "--iso", "--out-root", "--out", "--port", "--serve", "--link-base"];
     let words = positional_args(rest, &value_flags);
     let sub = words.first().map(String::as_str).unwrap_or("status");
     let repo = bootstrap_repo_dir(opt(rest, "--dir"))?;
@@ -14746,6 +14662,7 @@ fn cmd_bootstrap(rest: &[String], as_json: bool) -> Result<(), String> {
         "help" | "-h" | "--help" => Err(HELP.to_string()),
         "status" => cmd_bootstrap_status(&repo, as_json),
         "doctor" => cmd_bootstrap_doctor(&repo, as_json),
+        "dashboard" | "web" => cmd_bootstrap_dashboard(&repo, rest, as_json),
         "phase1" | "1" => cmd_bootstrap_run(&repo, "phase1", None, out_root, false),
         "phase2" | "2" => cmd_bootstrap_run(&repo, "phase2", iso, out_root, false),
         "phase3" | "3" => cmd_bootstrap_run(&repo, "phase3", iso, out_root, skip_publish),
@@ -14793,60 +14710,14 @@ fn cmd_publish_build(dir: &Path) -> Result<(), String> {
 /// Write the deterministic source tarball of git HEAD to `dest` and return
 /// its gzip bytes.
 fn publish_source_tarball(dir: &Path, dest: &Path) -> Result<Vec<u8>, String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
+    use zos_bootstrap::Host;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let archive = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["archive", "--format=tar", "--prefix=zos-cli/", "HEAD"])
-        .output()
-        .map_err(|e| format!("git: {e}"))?;
-    if !archive.status.success() {
-        return Err(format!(
-            "git archive failed: {}",
-            String::from_utf8_lossy(&archive.stderr).trim()
-        ));
-    }
-    let mut child = Command::new("gzip")
-        .args(["-n", "-9", "-c"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("gzip: {e}"))?;
-    // gzip has to be read from and written to at the same time: feeding it
-    // the whole archive before collecting any output deadlocks once the
-    // compressed stream passes the 64KB pipe buffer, because gzip then stops
-    // reading its stdin, this write blocks, and `wait_with_output` — which
-    // is what would drain the output — never runs. The source tarball is
-    // ~300KB compressed, so that is not a corner case: it hangs every run.
-    // The write goes to its own thread while this one collects the output.
-    let mut stdin = child.stdin.take().ok_or("gzip: no stdin")?;
-    let payload = archive.stdout;
-    let writer = std::thread::spawn(move || {
-        let result = stdin.write_all(&payload);
-        // Closing is what tells gzip the input is finished; leaving the
-        // handle alive in the thread would have it wait for more forever.
-        drop(stdin);
-        result.map_err(|e| format!("gzip: {e}"))
-    });
-    let gz = child.wait_with_output().map_err(|e| format!("gzip: {e}"))?;
-    // gzip's own failure first: a broken pipe shows up here as EPIPE, and
-    // reporting that instead of gzip's status would hide the real reason.
-    let wrote = writer
-        .join()
-        .map_err(|e| format!("gzip: writer: {e:?}"))?;
-    if !gz.status.success() {
-        return Err(format!(
-            "gzip failed: {}",
-            String::from_utf8_lossy(&gz.stderr).trim()
-        ));
-    }
-    wrote?;
-    std::fs::write(dest, &gz.stdout).map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(gz.stdout)
+    let mut host = zos_bootstrap::NativeHost::new();
+    let bytes = host.source_tarball(dir)?;
+    std::fs::write(dest, &bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(bytes)
 }
 
 fn cmd_publish_source(
@@ -17621,6 +17492,10 @@ zos — the command-line driver for the plugin registry
                                      run phase1, phase2 and phase3 in order
   zos bootstrap doctor [--dir DIR] [--json]
                                      check repo scripts, tools and phase-1 ISO
+  zos bootstrap dashboard [--dir DIR] [--out FILE] [--port N] [--link-base URL] [--json]
+                                     write publish/dashboard.html with phase state
+                                     and clickable links; --port N serves it live;
+                                     --link-base URL points links at a hosted server
                                      (repo defaults to $ZOS_FREEBUFF2_DIR, else
                                      ~/projects/freebuff2)
 
@@ -17844,8 +17719,6 @@ fn cmd_peer(rest: &[String], as_json: bool) -> Result<(), String> {
     }
 }
 
-
-
 fn cmd_search_github(query: &str, limit: usize, as_json: bool) -> Result<(), String> {
     let out = std::process::Command::new("gh")
         .args(["search", "repos", query, "--limit", &limit.to_string(), "--json", "name,fullName,url,description,stargazersCount"])
@@ -17917,8 +17790,6 @@ fn cmd_search_cmd(rest: &[String], as_json: bool) -> Result<(), String> {
         other => Err(format!("zos search {other}: use github, live")),
     }
 }
-
-
 
 fn cmd_signal_github_send(issue: &str, msg: &str, repo: &str) -> Result<(), String> {
     let out = std::process::Command::new("gh")
@@ -20276,45 +20147,7 @@ fn cmd_archive_upload(rest: &[String], words: &[String], as_json: bool) -> Resul
     Ok(())
 }
 
-fn archive_hex32(hex: &str) -> Result<Vec<u8>, String> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return Err(format!("expected 32-byte hex digest, got {} chars", bytes.len()));
-    }
-    let mut out = Vec::with_capacity(32);
-    for pair in bytes.chunks(2) {
-        let s = std::str::from_utf8(pair).map_err(|_| "bad hex".to_string())?;
-        out.push(u8::from_str_radix(s, 16).map_err(|_| format!("bad hex byte {s}"))?);
-    }
-    Ok(out)
-}
-
-fn archive_base32_nopad(data: &[u8]) -> String {
-    const A: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut out = String::new();
-    let mut buffer: u32 = 0;
-    let mut bits: u32 = 0;
-    for byte in data {
-        buffer = (buffer << 8) | *byte as u32;
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            out.push(A[((buffer >> bits) & 31) as usize] as char);
-        }
-    }
-    if bits > 0 {
-        out.push(A[((buffer << (5 - bits)) & 31) as usize] as char);
-    }
-    out
-}
-
 /// Raw CIDv1 (codec 0x55, sha2-256), base32 lowercase, like publish-chunked-ipfs.py.
-fn archive_raw_cid(data: &[u8]) -> Result<String, String> {
-    let digest = archive_hex32(&sha256_hex(data))?;
-    let mut block = vec![0x01, 0x55, 0x12, 0x20];
-    block.extend_from_slice(&digest);
-    Ok(format!("b{}", archive_base32_nopad(&block)))
-}
 
 fn archive_write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {

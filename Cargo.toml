@@ -2,7 +2,7 @@
 # whose other crates reference paths that are not on this machine, and this
 # binary must build from the registry alone.
 [workspace]
-members = ["crates/nora-wasm"]
+members = ["crates/nora-wasm", "crates/zos-bootstrap"]
 
 [package]
 name = "zos-cli"
@@ -28,3 +28,4 @@ libloading = "0.8"
 # a chroot, a published crate — can resolve. terrars 0.1.13 is published on
 # nora (same sources) and the registry below already points crates.io there.
 terrars = "0.1.13"
+zos-bootstrap = { path = "crates/zos-bootstrap" }
