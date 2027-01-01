@@ -90,7 +90,7 @@ fn trust_path() -> PathBuf {
     if let Ok(explicit) = std::env::var(TRUST_ENV) {
         return PathBuf::from(explicit);
     }
-    crate::home_dir().join(TRUST_REL)
+    zos_plugin_sdk::home_dir().join(TRUST_REL)
 }
 
 fn load_from(path: &Path) -> Ledger {
@@ -180,7 +180,7 @@ fn stamp_now() -> String {
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| crate::unix_stamp().to_string())
+        .unwrap_or_else(|| zos_plugin_sdk::unix_stamp().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -224,7 +224,7 @@ pub fn run_site(
                     entry.name
                 ));
             }
-            crate::print_answer(as_json, &body)
+            zos_plugin_sdk::print_answer(as_json, &body)
         }
         Err(message) => {
             record_into(&mut ledger, &entry.name, false);

@@ -1,0 +1,26 @@
+{
+  "name": "terms",
+  "version": "0.1.0",
+  "description": "the vocabulary of the code, extracted one wave at a time",
+  "type": "ffi",
+  "crate-type": "cdylib",
+  "binary": "target/release/libzos_plugin_terms.so",
+  "source": "src/lib.rs",
+  "build": "cargo build --release -p zos-plugin-terms",
+  "config": {},
+  "commands": {
+    "terms": "zos terms"
+  },
+  "ffi_exports": {
+    "lifecycle": [
+      "zos_plugin_name",
+      "zos_plugin_init",
+      "zos_plugin_destroy",
+      "zos_plugin_free_string"
+    ],
+    "operations": [
+      "command",
+      "about"
+    ]
+  }
+}

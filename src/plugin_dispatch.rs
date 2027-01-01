@@ -16,7 +16,8 @@
 //! knows is never handed to a plugin, so a registry cannot shadow `zos
 //! list`. A plugin gets what the binary does not have.
 
-use crate::{invoke_binary, load_registry, print_answer, usage, Entry};
+use crate::{invoke_binary, load_registry, usage, Entry};
+use zos_plugin_sdk::print_answer;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -29,10 +30,10 @@ use std::process::Command;
 /// the match grows an arm this list does not know about.
 const BUILTIN: &[&str] = &[
     "apropos", "archive", "attach", "bootstrap", "buffy", "cf", "chat", "chroot", "deploy", "df",
-    "docs", "drivers", "enrich", "erdfa", "escalate", "eval", "export", "git", "help", "introspect",
+    "drivers", "enrich", "erdfa", "escalate", "eval", "export", "git", "help", "introspect",
     "invoke", "ipfs", "list", "microsite", "mounts", "nft", "onboard", "paste", "peer", "peers",
     "pipeline", "plugin", "plugins", "proof", "provision", "publish", "qos", "recent", "recover",
-    "relay", "run", "search", "show", "signal", "signals", "storage", "task", "terms", "tile",
+    "relay", "run", "search", "show", "signal", "signals", "storage", "task", "tile",
     "tool", "vendormod", "verify", "version", "vm", "zkperf",
 ];
 
@@ -121,6 +122,15 @@ fn unknown(command: &str) -> String {
 /// parameters — they reach the command verbatim, never through a second
 /// round of shell parsing. A non-zero exit is the CLI's exit.
 fn run_shell(line: &str, rest: &[String]) -> Result<(), String> {
+    // A line that calls zos is not a way to run a command: it would fork
+    // zos, which would dispatch to the same line, until the machine says
+    // no. A plugin that wants the binary to reach it declares `type: ffi`.
+    if line.split_whitespace().next() == Some("zos") {
+        return Err(format!(
+            "the shell line for this command is `{line}`, which calls zos again and \
+             would recurse; a plugin the host runs declares type \"ffi\" with a shared object"
+        ));
+    }
     let script = format!("{line} \"$@\"");
     let status = Command::new("sh")
         .arg("-c")
@@ -314,6 +324,12 @@ mod tests {
     fn builtin_names_are_not_offered_twice() {
         let entry = entry("tool", "", Some(json!({"list": "anything list"})));
         assert!(dispatchable(&entry).is_empty(), "a builtin claim can never run");
+    }
+
+    #[test]
+    fn a_line_that_calls_zos_is_refused_before_it_forks() {
+        let error = run_shell("zos hello", &[]).unwrap_err();
+        assert!(error.contains("recurse"), "{error}");
     }
 
     /// The list above mirrors what `main` decides before the fallback:

@@ -53,11 +53,11 @@ fn repos_path() -> PathBuf {
     if let Ok(explicit) = std::env::var(REPOS_ENV) {
         return PathBuf::from(explicit);
     }
-    crate::home_dir().join(REPOS_REL)
+    zos_plugin_sdk::home_dir().join(REPOS_REL)
 }
 
 fn clones_dir() -> PathBuf {
-    crate::home_dir().join(CLONES_REL)
+    zos_plugin_sdk::home_dir().join(CLONES_REL)
 }
 
 fn load_repos() -> Result<Vec<Repo>, String> {

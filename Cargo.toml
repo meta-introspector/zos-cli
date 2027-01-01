@@ -1,8 +1,19 @@
 # Its own workspace root on purpose: `~/zos-server` is a member of a workspace
 # whose other crates reference paths that are not on this machine, and this
 # binary must build from the registry alone.
+#
+# The workspace holds what the binary links (zos-bootstrap, zos-plugin-sdk)
+# and the plugins themselves. A plugin is a member but never a *dependency*
+# of the binary: it is built as its own cdylib and reached by dlopen, so a
+# clean checkout still builds `zos` without knowing any plugin exists.
 [workspace]
-members = ["crates/nora-wasm", "crates/zos-bootstrap"]
+members = [
+    "crates/nora-wasm",
+    "crates/zos-bootstrap",
+    "crates/zos-plugin-sdk",
+    "plugins/docs",
+    "plugins/terms",
+]
 
 [package]
 name = "zos-cli"
@@ -29,3 +40,4 @@ libloading = "0.8"
 # nora (same sources) and the registry below already points crates.io there.
 terrars = "0.1.13"
 zos-bootstrap = { path = "crates/zos-bootstrap" }
+zos-plugin-sdk = { path = "crates/zos-plugin-sdk" }

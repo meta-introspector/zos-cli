@@ -1,0 +1,15 @@
+[package]
+name = "zos-plugin-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "What a zos plugin and the zos binary share: arguments, paths, answers, and the C ABI"
+license = "MIT"
+
+# The binary depends on this crate and so does every plugin, so a helper
+# exists once. A path dependency on the *sdk* is not a path dependency on
+# a plugin: the shipped binary never links a plugin crate.
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = "1"

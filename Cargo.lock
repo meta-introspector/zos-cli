@@ -1407,4 +1407,28 @@ dependencies = [
  "serde_json",
  "terrars",
  "zos-bootstrap",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-docs"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "zos-plugin-terms"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
 ]
