@@ -23,6 +23,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PLUGINS_DIR="${ZOS_PLUGINS_DIR:-$HOME/zos-server/plugins}"
 REGISTRY="${ZOS_PLUGIN_REGISTRY:-$PLUGINS_DIR/zos-plugin-registry.json}"
+# Where cargo put the shared objects: the repo's own target, or wherever
+# CARGO_TARGET_DIR points when the build ran somewhere else.
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+case "$TARGET_DIR" in
+    /*) ;;
+    *) TARGET_DIR="$ROOT/$TARGET_DIR" ;;
+esac
 
 cd "$ROOT"
 
@@ -60,7 +67,7 @@ cargo build --release "${package_args[@]}"
 mkdir -p "$PLUGINS_DIR"
 installed=()
 for name in "${names[@]}"; do
-    so="target/release/libzos_plugin_$(echo "$name" | tr '-' '_').so"
+    so="$TARGET_DIR/release/libzos_plugin_$(echo "$name" | tr '-' '_').so"
     if [ ! -f "$so" ]; then
         echo "expected $so after the build" >&2
         exit 1
