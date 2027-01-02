@@ -1,0 +1,14 @@
+[package]
+name = "zos-plugin-introspect"
+version = "0.1.0"
+edition = "2021"
+description = "`zos introspect` as a plugin: the compiler front end, resolved against the pastebin"
+license = "AGPL-3.0"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = "1"
+zos-plugin-sdk = { path = "../../crates/zos-plugin-sdk" }

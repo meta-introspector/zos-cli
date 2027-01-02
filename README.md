@@ -51,6 +51,183 @@ The repo defaults to `$ZOS_FREEBUFF2_DIR`, else `~/projects/freebuff2`. The
 phases run `tools/bootstrap-three-phase.sh` in that repo and read its outputs
 under `publish/three-phase/`. See `docs/THREE_PHASE_BOOTSTRAP.md` in freebuff2.
 
+## zkperf traces: build and runtime of each package
+
+`scripts/zkperf-trace.py` monitors and traces every package in the Cargo
+workspace, then indexes the traces in the `zos-pgvector` embedding table:
+
+```bash
+python3 scripts/zkperf-trace.py build     # release build per package: wall ms, CPU, RSS, exit
+python3 scripts/zkperf-trace.py runtime   # zos --version, and zos verify <plugin> per plugin
+python3 scripts/zkperf-trace.py index     # upsert traces into zos_objects (zos-pgvector)
+python3 scripts/zkperf-trace.py similar   # find similar executions and code in the embedding
+python3 scripts/zkperf-trace.py merge     # embed code, find similar, upsert merged objects
+python3 scripts/zkperf-trace.py verify    # check rows in zos_objects and semantic search hits
+python3 scripts/zkperf-trace.py show      # list trace files
+```
+
+Traces are JSON records under `.zkperf/traces/` (schema `zkperf-trace/1`) with a
+zkperf witness line appended to `.zkperf/traces/witnesses.jsonl`. Each record
+holds the command, duration, CPU user/sys time, max RSS, exit code, output hash
+and tail, and trace events. `--perf` also records `perf.data` and converts it to
+DA51 shards with `zkperf-record` when `perf` is permitted; on this host
+`perf_event_paranoid` is 4, so the trace records `perf.available=false` and
+keeps the timing measurements.
+
+The crates that had no runtime entry point (`nora-wasm`, `zos-bootstrap`,
+`zos-plugin-sdk`) are now plugins in `plugins/nora-wasm`, `plugins/zos-bootstrap`
+and `plugins/zos-plugin-sdk`. Each declares a `self_test` operation with one case
+for every public function. The runtime trace calls `zos invoke <plugin>
+self_test '{}'` for those plugins and requires `ok: true`.
+
+`index` upserts one object per trace with `kind` `zkperf-build` or
+`zkperf-runtime`, `source` `zkperf`, and `id`
+`zkperf:<package>:<phase>:<started_unix_ns>`. `verify` uses the semantic search
+and a direct `zos_objects` check. Search reuses the embedding from
+`zos-pgvector` but runs an exact cosine scan through `psql` with index scans
+disabled: the plugin's HNSW query filters after the index scan, so it can
+return fewer rows than the requested limit and miss code rows.
+
+`similar` searches the embedding with each trace and reports similar executions
+(other traces) and similar code. `merge` first upserts each package's source
+files as kind `zkperf-code`, then finds similar executions and similar code,
+and upserts one merged object per package with id `zkperf:merged:<package>`
+and kind `zkperf-merged`. The merged object combines the package's build and
+runtime traces, its code, and the similar matches, and its embedding is
+assigned by the same upsert. Merged records are written to
+`.zkperf/traces/merged/`.
+
+The pipelight pipeline `zkperf-traces` runs the four steps in order.
+
+## Knowledge graph: words, declarations, and arrows
+
+`scripts/knowledge-graph.py` embeds words and whole declarations and stores
+the arrows between them, then answers graph queries:
+
+```bash
+python3 scripts/knowledge-graph.py scan        # extract, embed nodes, store arrows
+python3 scripts/knowledge-graph.py show        # node and arrow counts
+python3 scripts/knowledge-graph.py neighbors NODE
+python3 scripts/knowledge-graph.py similar NODE [--expand]
+python3 scripts/knowledge-graph.py similar --text "..."
+python3 scripts/knowledge-graph.py verify      # check nodes, arrows, orphans
+```
+
+A node is a file (`kg-file`), a declaration (`kg-decl`: a whole Rust item or
+Lean declaration with its full body), or a word (`kg-word`). Nodes are
+embedded in `zos_objects` with source `kg`. Arrows live in the Postgres table
+`zos_kg_edges` (`src`, `dst`, `relation`, `weight`): `contains` (file to
+declaration), `has_word` (declaration to word), and `references`
+(declaration to declaration, matched on exact identifiers). `scan` defaults
+to the repo's Rust sources; pass `.lean` files or directories to include
+Lean declarations. `similar` uses the exact cosine scan and can expand each
+hit to its arrows, which walks the graph. The pipelight pipeline
+`knowledge-graph` runs `scan` then `verify`.
+
+## Embedding lattice plugin
+
+`plugins/lattice` is a zos plugin for the Nonce-Driven Embedding Lattice
+experiment. Nodes are the integers 1..N. Multiplication gives the composition
+arrows `(a, b) -> a*b`, and each whole points to its parts. GCD and LCM give
+the meet and join. An identity hash plus a nonce seeds a starting placement.
+The plugin writes a MiniZinc model and data file, solves it with the MiniZinc
+binary (found from `ZOS_LATTICE_MINIZINC`, `PATH`, or `/nix/store`), and checks
+whether the solution recovers the prime-exponent lattice up to a dimension
+permutation.
+
+```bash
+cargo build --release -p zos-plugin-lattice
+zos verify lattice
+zos invoke lattice graph '{"n":100}'
+zos invoke lattice model '{"n":12}'
+zos invoke lattice run '{"n":100}'
+zos invoke lattice self_test '{}'
+```
+
+`run` with `n=100`, 25 primes, and 25 dimensions checks 100 nodes, 4950 meet
+pairs and 547 join pairs, and reports the dimension to prime permutation.
+
+Two more plugins wrap the minizinc-introspector crates `embedding_analyzer` and
+`minizinc_output_parser`. Both live in `plugins/`, each with a self test for
+every function:
+
+- `embedding-analyzer`: `relationships`, `embeddings`, `cooccurrence`, and
+  `analyze` parse the MiniZinc DZN data files and check Euclidean distances,
+  loss, too-close antonyms, and possible antonyms.
+- `minizinc-output-parser`: `parse` reads solver output for `word_map`,
+  `embeddings`, and `Loss`, and renders the fixed embeddings DZN for the next
+  chunk.
+
+```bash
+cargo build --release -p zos-plugin-embedding-analyzer \
+  -p zos-plugin-minizinc-output-parser
+zos invoke embedding-analyzer self_test '{}'
+zos invoke embedding-analyzer relationships '{"path":".../data_declarations.mzn"}'
+zos invoke minizinc-output-parser parse '{"text":"word_map = ..."}'
+zos invoke minizinc-output-parser self_test '{}'
+```
+
+### Provers: Lean, Coq, Agda, HOL, UniMath, Mathlib, MiniZinc
+
+`closure/provers.toml` lists the provers and libraries. `scripts/provers.py
+probe` runs each checker, `scan` counts files and declarations in working
+trees and bare git mirrors, and `seed` writes `Prover`/`Library` nodes, open
+obligations for missing checkers, and library `checks_with` edges into
+`closure/proof-graph.json`. A `Theorem` needs a witnessed `checks_with`
+arrow to a trusted `Prover`. MiniZinc is a solver, not a proof kernel.
+
+## Closed proof-carrying system: `closure/` and `proof-graph`
+
+The plan is in `docs/closed-proof-system-plan.md`. The first two pieces are in
+place:
+
+- `plugins/proof-graph`: typed graph with node kinds `Definition`, `Theorem`,
+  `Specification`, `Implementation`, `Dependency`, `Compiler`, `Artifact`,
+  `Witness` and arrow kinds `implements`, `proves`, `depends_on`, `refines`,
+  `extracts`, `compiles_with`, `reproduces`, `hash_commits`. An arrow is `open`
+  until it has a valid witness (command + exit code 0). Objects `Post`,
+  `Instance`, `Decl`, `Program`, `Implementation` must have a chain to a
+  `Definition` or `Specification`; there is no standalone value. Ops: `define`,
+  `relate`, `neighbors`, `gaps`, `closure`, `chain`, `fixed_point`, `export`,
+  `self_test`.
+- `closure/`: `closure.toml`, `trust-boundary.toml`, `proof-graph.json`, and
+  generated `source-manifest.cbor`, `dependency-graph.cbor`,
+  `artifact-graph.cbor`, `report.json`, `closure-report.md`.
+- `scripts/closure.py`: `source` hashes files, `deps` reads `flake.lock` and
+  `Cargo.lock`, `check` shows the five closure conditions, `iterate` runs the
+  reachability fixed point, `report` writes the report.
+
+```bash
+cargo build --release --offline -p zos-plugin-proof-graph
+zos verify proof-graph
+zos invoke proof-graph self_test '{}'
+python3 scripts/closure.py source
+python3 scripts/closure.py deps
+python3 scripts/closure.py check
+python3 scripts/closure.py iterate
+```
+
+## Peer signal channel: `zos signal`
+
+The `signal` plugin is a channel for peer signals (echoes). Workflows post
+signals as comments; peers poll them and respond.
+
+```bash
+# GitHub issue comments
+zos signal github send --issue 1 --repo meta-introspector/zos-cli --message "hello from zos"
+zos signal github poll --issue 1 --repo meta-introspector/zos-cli
+
+# Relay room
+zos signal relay send --relay https://kant-zk-relay.jmikedupont2.workers.dev \
+  --room <room_id> --message "hello from zos"
+zos signal relay poll --relay https://kant-zk-relay.jmikedupont2.workers.dev \
+  --room <room_id> --cursor 0
+```
+
+`send` uses `gh issue comment` for GitHub and `curl` POST for a relay room.
+`poll` uses `gh api` for GitHub and an HTTP GET for a relay room. Build the
+plugin with `scripts/build-plugins.sh signal`.
+
 ## Build
 
 ```bash

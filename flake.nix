@@ -67,11 +67,29 @@
         wasmArtifacts = craneLib.buildDepsOnly wasmCommonArgs;
       in
       {
+        # The package carries the binary and the repo's cdylib plugins, so one
+        # nix profile generation is one complete zos version: bin/zos plus
+        # share/zos/plugins/<name>/{manifest.json,libzos_plugin_<name>.so}.
         packages.zos-cli = craneLib.buildPackage (commonArgs // {
           inherit cargoArtifacts;
           pname = "zos-cli";
-          version = "0.2.2";
-          cargoExtraArgs = "--locked --bin zos";
+          version = "0.2.3";
+          cargoExtraArgs = "--locked --workspace";
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/bin $out/share/zos/plugins
+            cp target/release/zos $out/bin/zos
+            for d in plugins/*/; do
+              name=$(basename "$d")
+              safe=$(printf '%s' "$name" | tr '-' '_')
+              so="target/release/libzos_plugin_$safe.so"
+              [ -f "$so" ] || continue
+              mkdir -p "$out/share/zos/plugins/$name"
+              cp "$so" "$out/share/zos/plugins/$name/"
+              cp "$d/manifest.json" "$out/share/zos/plugins/$name/manifest.json"
+            done
+            runHook postInstall
+          '';
           meta = with pkgs.lib; {
             description = "Command-line driver for the ZOS plugin registry";
             license = licenses.agpl3Plus;

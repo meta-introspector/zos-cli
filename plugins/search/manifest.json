@@ -1,0 +1,26 @@
+{
+  "name": "search",
+  "version": "0.1.0",
+  "description": "full text over pastes, docs, git and chat, plus provider probes",
+  "type": "ffi",
+  "crate-type": "cdylib",
+  "binary": "target/release/libzos_plugin_search.so",
+  "source": "src/lib.rs",
+  "build": "cargo build --release -p zos-plugin-search",
+  "config": {},
+  "commands": {
+    "search": "zos search"
+  },
+  "ffi_exports": {
+    "lifecycle": [
+      "zos_plugin_name",
+      "zos_plugin_init",
+      "zos_plugin_destroy",
+      "zos_plugin_free_string"
+    ],
+    "operations": [
+      "command",
+      "about"
+    ]
+  }
+}

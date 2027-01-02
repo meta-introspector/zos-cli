@@ -1,0 +1,26 @@
+{
+  "name": "recent",
+  "version": "0.1.0",
+  "description": "newest chats, tasks, commits, posts and sites",
+  "type": "ffi",
+  "crate-type": "cdylib",
+  "binary": "target/release/libzos_plugin_recent.so",
+  "source": "src/lib.rs",
+  "build": "cargo build --release -p zos-plugin-recent",
+  "config": {},
+  "commands": {
+    "recent": "zos recent"
+  },
+  "ffi_exports": {
+    "lifecycle": [
+      "zos_plugin_name",
+      "zos_plugin_init",
+      "zos_plugin_destroy",
+      "zos_plugin_free_string"
+    ],
+    "operations": [
+      "command",
+      "about"
+    ]
+  }
+}

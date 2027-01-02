@@ -1400,12 +1400,21 @@ dependencies = [
 
 [[package]]
 name = "zos-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libloading",
  "serde",
  "serde_json",
  "terrars",
+ "zos-bootstrap",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-bootstrap"
+version = "0.2.2"
+dependencies = [
+ "serde_json",
  "zos-bootstrap",
  "zos-plugin-sdk",
 ]
@@ -1419,10 +1428,91 @@ dependencies = [
 ]
 
 [[package]]
+name = "zos-plugin-embedding-analyzer"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-introspect"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-lattice"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-minizinc-output-parser"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-nora-wasm"
+version = "0.1.0"
+dependencies = [
+ "nora-wasm",
+ "serde_json",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-proof-graph"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-recent"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
+]
+
+[[package]]
 name = "zos-plugin-sdk"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "zos-plugin-sdk-self"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-search"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
+]
+
+[[package]]
+name = "zos-plugin-signal"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zos-plugin-sdk",
 ]
 
 [[package]]

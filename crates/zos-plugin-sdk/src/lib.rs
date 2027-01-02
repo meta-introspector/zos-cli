@@ -143,21 +143,200 @@ pub fn unix_stamp() -> u64 {
         .unwrap_or(0)
 }
 
+/// The answer, shaped for the terminal: JSON is pretty-printed when it is
+/// JSON, and verbatim when it is not. Returned as text so a plugin can put
+/// it into its own answer instead of writing to stdout.
+pub fn format_answer(as_json: bool, answer: &str) -> String {
+    if as_json {
+        return format!("{answer}\n");
+    }
+    match serde_json::from_str::<serde_json::Value>(answer) {
+        Ok(value) => match serde_json::to_string_pretty(&value) {
+            Ok(pretty) => format!("{pretty}\n"),
+            Err(_) => format!("{answer}\n"),
+        },
+        Err(_) => answer.to_string(),
+    }
+}
+
 /// The answer, as the host prints it: JSON is pretty-printed when it is
 /// JSON, and verbatim when it is not.
 pub fn print_answer(as_json: bool, answer: &str) -> Result<(), String> {
-    if as_json {
-        println!("{answer}");
-        return Ok(());
-    }
-    match serde_json::from_str::<serde_json::Value>(answer) {
-        Ok(value) => println!(
-            "{}",
-            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
-        ),
-        Err(_) => print!("{answer}"),
-    }
+    print!("{}", format_answer(as_json, answer));
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// HTTP — one implementation for the host and every plugin it dispatches to
+// ---------------------------------------------------------------------------
+
+const PASTEBIN_URL_ENV: &str = "ZOS_PASTEBIN_URL";
+const PASTEBIN_TOKEN_ENV: &str = "ZOS_PASTEBIN_TOKEN";
+const PASTEBIN_TOKEN_FILE_ENV: &str = "ZOS_PASTEBIN_TOKEN_FILE";
+const DEFAULT_PASTEBIN: &str = "http://127.0.0.1:8090";
+
+pub fn urlencode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+pub fn pastebin_base() -> String {
+    std::env::var(PASTEBIN_URL_ENV)
+        .unwrap_or_else(|_| DEFAULT_PASTEBIN.to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// The pastebin token, looked for where this machine keeps it. Never printed.
+pub fn pastebin_token() -> Result<String, String> {
+    if let Ok(token) = std::env::var(PASTEBIN_TOKEN_ENV) {
+        if !token.trim().is_empty() {
+            return Ok(token.trim().to_string());
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path) = std::env::var(PASTEBIN_TOKEN_FILE_ENV) {
+        candidates.push(PathBuf::from(path));
+    }
+    candidates.push(home_dir().join(".config/zos/pastebin-token"));
+    candidates.push(PathBuf::from("/tmp/buffy-d1.token"));
+    for path in candidates {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let token = text.trim();
+            if !token.is_empty() {
+                return Ok(token.to_string());
+            }
+        }
+    }
+    Err(format!(
+        "no pastebin token: set ${PASTEBIN_TOKEN_ENV}, or write ~/.config/zos/pastebin-token"
+    ))
+}
+
+pub fn http_text(url: &str) -> Result<String, String> {
+    let out = std::process::Command::new("curl")
+        .args(["-sS", "--fail", "-L", "--max-time", "60", url])
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "GET {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn http_post_json(url: &str, body: &str) -> Result<String, String> {
+    let out = std::process::Command::new("curl")
+        .args([
+            "-sS",
+            "-L",
+            "--max-time",
+            "180",
+            "-X",
+            "POST",
+            "-H",
+            "content-type: application/json",
+            "--data-binary",
+            body,
+            "-w",
+            "\n%{http_code}",
+        ])
+        .arg(url)
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "POST {url}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (payload, status) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
+    let code: u16 = status.trim().parse().unwrap_or(0);
+    if !(200..300).contains(&code) {
+        let detail: String = payload.trim().chars().take(300).collect();
+        return Err(format!("POST {url}: HTTP {code}: {detail}"));
+    }
+    Ok(payload.to_string())
+}
+
+/// One HTTP call through curl, configured from a file so the token does not
+/// appear in the process list.
+pub fn http_via_curl(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    token: Option<&str>,
+) -> Result<String, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("zos-http-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let escape = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut config = format!("url = \"{}\"\n", escape(url));
+    if let Some(token) = token {
+        config.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            escape(token)
+        ));
+    }
+    config.push_str("silent\nshow-error\nfail-with-body\n");
+    if method != "GET" {
+        config.push_str(&format!("request = \"{method}\"\n"));
+    }
+    if let Some(body) = body {
+        let body_path = dir.join("body.json");
+        std::fs::write(&body_path, body).map_err(|e| format!("{}: {e}", body_path.display()))?;
+        config.push_str(&format!(
+            "header = \"content-type: application/json\"\ndata-binary = \"@{}\"\n",
+            escape(&body_path.display().to_string())
+        ));
+    }
+    let config_path = dir.join("curl.conf");
+    std::fs::write(&config_path, &config).map_err(|e| format!("{}: {e}", config_path.display()))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+    }
+    let output = std::process::Command::new("curl")
+        .arg("--config")
+        .arg(&config_path)
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    let _ = std::fs::remove_dir_all(&dir);
+    if !output.status.success() {
+        let answer = String::from_utf8_lossy(&output.stdout);
+        let answer = answer.trim();
+        let detail = if answer.is_empty() {
+            String::new()
+        } else {
+            format!("\n{answer}")
+        };
+        return Err(format!(
+            "{method} {url} failed: {}{detail}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The pastebin, with its token when this machine has one.
+pub fn public_http(method: &str, path: &str, body: Option<&str>) -> Result<String, String> {
+    let url = format!("{}{}", pastebin_base(), path);
+    let token = pastebin_token().ok();
+    http_via_curl(method, &url, body, token.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -323,6 +502,11 @@ macro_rules! zos_plugin {
         #[no_mangle]
         pub extern "C" fn zos_plugin_version() -> *const ::std::os::raw::c_char {
             $crate::leak_cstr(ZOS_PLUGIN_VERSION)
+        }
+
+        #[no_mangle]
+        pub extern "C" fn zos_plugin_description() -> *const ::std::os::raw::c_char {
+            $crate::leak_cstr(DESCRIPTION)
         }
     };
 }
